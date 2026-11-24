@@ -6,6 +6,14 @@ bullet: CI refuses the push otherwise, and the in-app update prompt shows
 these bullets to anyone updating. Entries before 2026-09-24 were rebuilt
 from the commit history.
 
+## 2026-11-24
+- Every save in the Journal's action bar (Edit, Add / Exit Lots, Dividend, Roll, Close / Stops, Spread, Tag) now shows a confirmation you have to click OK on. Your table selection is cleared after each save, so a second click can no longer save onto the next trade in the list by mistake. Pick the next trade, check its ticker and date, then save
+- Add to Position and Exit in Pieces stay on the same trade after you save, instead of jumping to the first trade in the list
+- Full app: shorts show a negative quantity in the trade table and in Group by ticker
+- Tags are listed A to Z everywhere, whether or not they start with a capital, including on each trade
+- Consolidate Scaled Positions now finds trades you typed in by hand alongside your broker's trades for the same stock. Hand-entered trades used to be kept apart because they carry no broker account
+- When IB's history doesn't reach back to your buys, a sale it brings in now closes the hand-entered trades whose sizes add up to it (two buys of 100 closed by one sale of 200). Before, it only matched a single trade of exactly that size. Those trades keep your notes and tags
+
 ## 2026-11-11.1
 - Trade Log now opens in Easy mode. Turn on "Full app" in the sidebar to get every page back; each log remembers your choice, so if you've switched once it stays the way you left it
 - Easy mode's open-trades table now shows Entry Date, Ticker, Price, Q, Tag, Open PnL, Stop and Distance from Stop, then Notes. Shorts show a negative quantity. Distance from Stop is how far the live price is from your stop as a % of the price: positive while there's room left, negative once it's through

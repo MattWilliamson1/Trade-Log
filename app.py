@@ -18,7 +18,7 @@ import warnings as _warnings
 _warnings.filterwarnings("ignore", message=r"The inplace keyword", module=r"yfinance(\.|$)")
 import plotly.graph_objects as go
 from pathlib import Path
-from db import init_db, get_connection, is_duplicate_trade, find_open_trade_id, find_open_trade_by_ticker_qty
+from db import init_db, get_connection, is_duplicate_trade, find_open_trade_id, find_open_trade_by_ticker_qty, find_open_trades_for_close
 import db as _db
 import ib_client as _ib_mod
 try:
@@ -610,7 +610,7 @@ def _pos_rollup(col: str, vals: list) -> str:
         return str(int(max(nums))) if nums else "—"
     if col == "Tags":
         tags = dict.fromkeys(t.strip() for v in present for t in str(v).split(",") if t.strip())
-        return ", ".join(tags) or "—"
+        return ", ".join(sorted(tags, key=str.lower)) or "—"
     uniq = list(dict.fromkeys(str(v) for v in present))
     return uniq[0] if len(uniq) == 1 else "—"
 
@@ -2480,7 +2480,7 @@ def compute_stats(pnl_tuple: tuple, dates_tuple: tuple, account_balance: float) 
 
 def load_trades() -> pd.DataFrame:
     with get_connection() as conn:
-        return pd.read_sql("""
+        _df = pd.read_sql("""
             SELECT
                 t.id, t.entry_date, t.ticker, t.quantity, t.entry_price,
                 t.exit_date, t.exit_price,
@@ -2499,6 +2499,11 @@ def load_trades() -> pd.DataFrame:
             GROUP BY t.id
             ORDER BY t.entry_date DESC
         """, conn)
+    # GROUP_CONCAT gives no order, so a trade's tags read alphabetically.
+    _df["tags"] = _df["tags"].map(
+        lambda v: ", ".join(sorted((x.strip() for x in v.split(",") if x.strip()), key=str.lower))
+        if isinstance(v, str) else v)
+    return _df
 
 
 def load_accounts() -> list[str]:
@@ -2532,7 +2537,9 @@ def set_account_balances(balances: dict[str, float]):
 
 def load_tags() -> list[dict]:
     with get_connection() as conn:
-        rows = conn.execute("SELECT id, name, description FROM tags ORDER BY name").fetchall()
+        # NOCASE: plain ORDER BY name puts every lowercase tag after "Z".
+        rows = conn.execute("SELECT id, name, description FROM tags "
+                            "ORDER BY name COLLATE NOCASE").fetchall()
         return [dict(r) for r in rows]
 
 
@@ -3215,6 +3222,21 @@ def _scale_group_key(r) -> tuple:
     )
 
 
+_SCALE_ACCT_IDX = 6   # position of account_name in _scale_group_key
+
+
+def _scale_base_key(r) -> tuple:
+    """_scale_group_key without the account."""
+    k = _scale_group_key(r)
+    return k[:_SCALE_ACCT_IDX] + k[_SCALE_ACCT_IDX + 1:]
+
+
+def _scale_real_accounts(members) -> set:
+    """Broker accounts among a set of trades. "Default" (what a trade typed in
+    by hand gets) isn't one, so it doesn't count as a different account."""
+    return {(m["account_name"] or "Default") for m in members} - {"Default"}
+
+
 def find_scale_groups(same_day_overlaps: bool = False) -> list:
     """Find clusters of separate trade rows that are really one scaled position.
 
@@ -3241,8 +3263,22 @@ def find_scale_groups(same_day_overlaps: bool = False) -> list:
                 WHERE entry_date IS NOT NULL AND entry_date != ''
                 ORDER BY entry_date, id"""
         ).fetchall()
+    # A trade typed in by hand lands in account "Default", while the broker
+    # fills of the same position carry the broker's account id. Grouping on the
+    # raw account kept the two apart, so a position whose first buys were added
+    # by hand (the broker's history didn't reach back far enough) never showed
+    # up here. When an instrument has exactly one broker account, its "Default"
+    # trades are treated as that account's.
+    by_base: dict = defaultdict(list)
     for r in rows:
-        by_key[_scale_group_key(r)].append(dict(r))
+        by_base[_scale_base_key(r)].append(dict(r))
+    for base, mem in by_base.items():
+        accts = _scale_real_accounts(mem)
+        for m in mem:
+            k = list(_scale_group_key(m))
+            if len(accts) == 1 and k[_SCALE_ACCT_IDX] == "Default":
+                k[_SCALE_ACCT_IDX] = next(iter(accts))
+            by_key[tuple(k)].append(m)
 
     groups: list = []
     for key, members in by_key.items():
@@ -3361,7 +3397,10 @@ def consolidate_trades(trade_ids: list) -> int:
         ).fetchall()]
         if len(members) != len(ids):
             raise ValueError("One or more trades no longer exist")
-        if len({_scale_group_key(m) for m in members}) != 1:
+        # Same rule as find_scale_groups: "Default" (entered by hand) can join
+        # one broker account, but two different broker accounts never merge.
+        _real_accts = _scale_real_accounts(members)
+        if len({_scale_base_key(m) for m in members}) != 1 or len(_real_accts) > 1:
             raise ValueError("Trades are not the same instrument / side / account")
         members.sort(key=lambda t: (str(t["entry_date"] or "")[:10], t["id"]))
         survivor = members[0]
@@ -3463,6 +3502,10 @@ def consolidate_trades(trade_ids: list) -> int:
                 sid,
             ),
         )
+        if _real_accts:
+            # The merged trade belongs to the broker account, not "Default".
+            conn.execute("UPDATE trades SET account_name=? WHERE id=?",
+                         (next(iter(_real_accts)), sid))
         conn.execute(f"DELETE FROM trades WHERE id IN ({oph})", other_ids)
     return sid
 
@@ -3804,6 +3847,22 @@ def set_setting(key, value):
     _bust("_v_settings")
 
 
+def _close_from_broker_fill(trade_id: int, td: dict) -> None:
+    """Close an open trade with a broker's close-only fill.
+
+    The trade is often one the user typed in (the broker's history didn't reach
+    its opening fill), so its own notes and tags stay. The fill's note is
+    only used when the trade has none.
+    """
+    with get_connection() as conn:
+        _r = conn.execute("SELECT notes FROM trades WHERE id=?", (int(trade_id),)).fetchone()
+    _own = ((_r["notes"] if _r else None) or "").strip()
+    update_trade(trade_id, exit_date=td["exit_date"], exit_price=td["exit_price"],
+                 notes=_own or td.get("notes"), current_stop=None,
+                 stop_enabled=False, tag_ids=get_trade_tag_ids(int(trade_id)),
+                 fx_rate_exit=td.get("fx_rate_exit") or _UNCHANGED)
+
+
 def import_parsed_trades(trade_list: list[dict]) -> dict:
     """Import broker-parsed trade dicts (IB Flex or Schwab) into the log.
 
@@ -3819,15 +3878,14 @@ def import_parsed_trades(trade_list: list[dict]) -> dict:
             # Close-only: open fill was outside the date range — find the matching
             # open trade by ticker+qty and close it.
             if td.get("close_only"):
-                match = find_open_trade_by_ticker_qty(
+                matches = find_open_trades_for_close(
                     td.get("ticker", ""), td.get("quantity"),
                     td.get("instrument_type", "stock"),
                     td.get("expiration"), td.get("strike"),
                 )
-                if match:
-                    update_trade(match, exit_date=td["exit_date"], exit_price=td["exit_price"],
-                                 notes=td.get("notes"), current_stop=None,
-                                 stop_enabled=False, tag_ids=[])
+                if matches:
+                    for match in matches:
+                        _close_from_broker_fill(match, td)
                     closed += 1
                 else:
                     errors.append(f"{td.get('ticker','?')}: closing fill of {td.get('quantity')} found, "
@@ -5619,18 +5677,65 @@ def _trade_added_dialog(summary: dict):
         st.rerun()
 
 
-@st.dialog("📤  Trade Closed")
+def _locked_dialog(title: str):
+    """st.dialog that a stray click outside can't dismiss (Streamlit 1.48+).
+
+    Older installs don't have ``dismissible``; they get a normal dialog."""
+    try:
+        return st.dialog(title, dismissible=False)
+    except TypeError:
+        return st.dialog(title)
+
+
+_NEXT_TRADE_NOTE = (
+    "**Working on another trade?** The list has moved on and your table "
+    "selection has been cleared, so nothing is picked yet. After you click "
+    "OK, select the next trade in the table (or in the tool's own list), "
+    "check the **ticker and date**, and then save."
+)
+
+
+def _show_saved_summary(summary: dict, title: str):
+    st.markdown(f"**{summary.get('title', title)}**")
+    for _ln in summary.get("lines", []):
+        st.markdown(_ln)
+    st.info(_NEXT_TRADE_NOTE, icon="👉")
+    if st.button("OK, I'll pick the next trade", type="primary", width="stretch",
+                 key="_trade_saved_ok"):
+        st.rerun()
+
+
+@_locked_dialog("📤  Trade Closed")
 def _trade_closed_dialog(summary: dict):
     """Closing confirmation — the mirror of _trade_added_dialog above.
 
     A close used to land as a toast that was gone before it was read, which is a
-    thin acknowledgement for the action that finalises a trade's P&L.
+    thin acknowledgement for the action that finalises a trade's P&L. It can't be
+    clicked away: students double-clicked Close and the second click, landing
+    on the row that had moved up into its place, closed that trade as well.
     """
-    st.markdown(f"**{summary.get('title', 'Trade closed.')}**")
-    for _ln in summary.get("lines", []):
-        st.markdown(_ln)
-    if st.button("OK", type="primary", width="stretch", key="_trade_closed_ok"):
-        st.rerun()
+    _show_saved_summary(summary, "Trade closed.")
+
+
+@_locked_dialog("💾  Saved")
+def _trade_saved_dialog(summary: dict):
+    """Confirmation for every other action-bar save (edit, lots, tags, ...)."""
+    _show_saved_summary(summary, "Saved.")
+
+
+def _confirm_saved(title: str, lines: list | None = None, closed: bool = False) -> None:
+    """Queue the save confirmation for the next run and clear the table selection.
+
+    The selection is held as row positions, so once a save re-sorts or shrinks
+    the table the same positions point at different trades, and the tool below
+    would quietly re-aim at the next one. Clearing it, plus a dialog that has to
+    be acknowledged, means the next save is always on a trade picked on purpose.
+    The caller still calls st.rerun().
+    """
+    st.session_state["_trade_closed" if closed else "_trade_saved"] = {
+        "title": title, "lines": list(lines or []),
+    }
+    st.session_state["_reset_table_sel"] = True
 
 
 def _close_export_dialog():
@@ -7638,6 +7743,9 @@ if page == P_JOURNAL:
     _just_closed = st.session_state.pop("_trade_closed", None)
     if _just_closed:
         _trade_closed_dialog(_just_closed)
+    _just_saved = st.session_state.pop("_trade_saved", None)
+    if _just_saved and not _just_closed:
+        _trade_saved_dialog(_just_saved)
 
     _just_added = st.session_state.pop("_trade_added", None)
     if _just_added:
@@ -8232,7 +8340,7 @@ if page == P_JOURNAL:
 
         fr2c1, fr2c2, fr2c3, fr2c4 = _filter_box.columns([1, 1, 1, 0.45])
         tag_filter   = fr2c1.multiselect("Tags (any match)",
-                            options=sorted(tag_name_to_id.keys()), placeholder="All tags", key="filter_tags")
+                            options=sorted(tag_name_to_id.keys(), key=str.lower), placeholder="All tags", key="filter_tags")
         date_col_sel = fr2c2.selectbox("Filter date", ["Entry Date", "Exit Date"], key="filter_date_col")
         date_range   = fr2c3.date_input("Date range", key="filter_date_range")
         fr2c4.markdown("<div style='margin-top:1.6rem'></div>", unsafe_allow_html=True)
@@ -8669,7 +8777,12 @@ if page == P_JOURNAL:
                 _ep.values,
             )
             display["Entry Price"] = [fmt_price(v) if pd.notna(v) else "—" for v in _adj_ep_vals]
-            display["Quantity"]       = filtered["quantity"].apply(fmt_qty)
+            # Shorts show a negative quantity (-100) so the side is readable at a glance.
+            _qty_sign = (
+                filtered["side"].map(lambda s: -1 if str(s).lower() == "short" else 1)
+                if "side" in filtered.columns else pd.Series(1, index=filtered.index)
+            )
+            display["Quantity"]       = (filtered["quantity"] * _qty_sign).apply(fmt_qty)
             display["Exit Price"]     = np.where(is_open_mask, "", filtered["exit_price"].apply(fmt_price))
             display["Live Price"]     = np.where(
                 is_open_mask,
@@ -9342,7 +9455,9 @@ if page == P_JOURNAL:
                         _signed_lot_cost = sum(l["quantity"] * _trade_side.get(int(l["trade_id"]), 1) * l["price"] for l in _open_lots_all)
                         # Partial exits reduce the open size but leave the per-share cost basis alone.
                         _signed_exit_qty = sum(l["quantity"] * _trade_side.get(int(l["trade_id"]), 1) for l in _exit_lots)
+                        _pos_sign = 1
                         if _signed_lot_qty != 0:
+                            _pos_sign  = -1 if (_signed_lot_qty - _signed_exit_qty) < 0 else 1
                             _total_qty = abs(_signed_lot_qty - _signed_exit_qty)
                             _avg_cost  = _signed_lot_cost / _signed_lot_qty
                         else:
@@ -9354,7 +9469,9 @@ if page == P_JOURNAL:
                         _signed_qty = (_grp["quantity"].fillna(0) * _signs)
                         _net_qty    = float(_signed_qty.sum())
                         _net_cost   = float((_signed_qty * _grp["entry_price"].fillna(0)).sum())
+                        _pos_sign = 1
                         if _net_qty != 0:
+                            _pos_sign  = -1 if _net_qty < 0 else 1
                             _total_qty = abs(_net_qty)
                             _avg_cost  = _net_cost / _net_qty
                         else:
@@ -9384,7 +9501,7 @@ if page == P_JOURNAL:
                     _pos_row["Ticker"]   = _tkr
                     _pos_row["Status"]   = "Open"
                     _pos_row["Trade ID"] = str(_ids[0]) if len(_ids) == 1 else f"{len(_ids)} trades"
-                    _pos_row["Quantity"]    = fmt_qty(_total_qty)
+                    _pos_row["Quantity"]    = fmt_qty(_pos_sign * _total_qty)
                     _pos_row["Entry Price"] = fmt_price(_avg_cost)
                     if "P&L" in vis:
                         _pos_row["P&L"] = fmt_pnl(_pnl_val)
@@ -9597,7 +9714,19 @@ if page == P_JOURNAL:
 
             Applied once per new selection (and whenever the picker is first
             drawn), so choosing a different trade by hand afterwards sticks.
-            Must run before the picker — and its search box — are drawn."""
+            Must run before the picker — and its search box — are drawn.
+
+            Also keeps the picker on the same trade when a save changes its
+            label (Add to Position changes the quantity and price in it): a
+            value that is no longer an option makes Streamlit fall back to the
+            first trade in the list, so the next Save would go onto that one."""
+            _cur = st.session_state.get(key)
+            if isinstance(_cur, str) and _cur not in labels:
+                _m = re.search(r"\(ID (\d+)\)\s*$", _cur)
+                _same = ([l for l in labels if l.rstrip().endswith(f"(ID {_m.group(1)})")]
+                         if _m else [])
+                if _same:
+                    st.session_state[key] = _same[0]
             if not want:
                 return
             if any(w not in labels for w in (want if isinstance(want, list) else [want])):
@@ -9651,7 +9780,7 @@ if page == P_JOURNAL:
                 inst_type      = str(row.get("instrument_type") or "stock").lower()
 
                 current_tag_ids   = get_trade_tag_ids(trade_id)
-                current_tag_names = [tag_id_to_name[i] for i in current_tag_ids if i in tag_id_to_name]
+                current_tag_names = sorted((tag_id_to_name[i] for i in current_tag_ids if i in tag_id_to_name), key=str.lower)
 
                 # Prices are stored in USD but were typed in the trade's own currency —
                 # show them back in that currency so an edit round-trips to the same
@@ -9947,7 +10076,7 @@ if page == P_JOURNAL:
                             # don't have — fetch once so its live price shows.
                             if edit_exchange != _ed_exch0:
                                 _request_live_price_fetch()
-                            st.success("Trade updated.")
+                            _confirm_saved(f"{edit_ticker.strip() or row['ticker']} (ID {trade_id}) updated.")
                             st.rerun()
 
                 st.markdown("**Attachments**")
@@ -10045,7 +10174,8 @@ if page == P_JOURNAL:
                                                                    native_to_usd(float(ap_price), _ap_fx),
                                                                    add_date=str(ap_date))
                                 _bust("_v_trades")
-                                st.success(f"Updated: {fmt_qty(new_qty)} total @ {fmt_price(new_avg)} avg cost")
+                                _confirm_saved(f"{ap_row['ticker']} (ID {ap_id}): added {fmt_qty(ap_qty)}.",
+                                               [f"- **Now:** {fmt_qty(new_qty)} total @ {fmt_price(new_avg)} avg cost"])
                                 st.rerun()
 
                         # ── Tax Lot View ───────────────────────────────────────────
@@ -10123,11 +10253,12 @@ if page == P_JOURNAL:
                                 _bust("_v_trades")
                                 _ep_shown = (fmt_price(ep_price) if ep_ccy == "USD"
                                              else f"{currency_symbol(ep_ccy)}{px_num(ep_price)}")
-                                if _remaining > 0:
-                                    st.success(f"Exited {fmt_qty(ep_qty)} @ {_ep_shown} · "
-                                       f"{fmt_qty(_remaining)} still open")
-                                else:
-                                    st.success(f"Exited {fmt_qty(ep_qty)} @ {_ep_shown} · position fully closed")
+                                _confirm_saved(
+                                    f"{ep_row['ticker']} (ID {ep_id}): exited {fmt_qty(ep_qty)} @ {_ep_shown}.",
+                                    [f"- **Exit date:** {fmt_date(ep_date, date_fmt)}",
+                                     f"- {fmt_qty(_remaining)} still open" if _remaining > 0
+                                     else "- Position fully closed"],
+                                    closed=_remaining <= 0)
                                 st.rerun()
 
 
@@ -10185,8 +10316,11 @@ if page == P_JOURNAL:
                                     add_trade_dividend(dv_id, str(dv_date), float(dv_aps),
                                                        float(dv_qty) if dv_qty else None,
                                                        notes=dv_notes or "")
-                                    st.success(f"Dividend recorded: {fmt_price(dv_aps)} / share"
-                                               + (f" · {fmt_price(dv_aps * dv_qty)} total" if dv_qty else ""))
+                                    _confirm_saved(
+                                        f"{dv_row['ticker']} (ID {dv_id}): dividend recorded.",
+                                        [f"- {fmt_price(dv_aps)} / share"
+                                         + (f" · {fmt_price(dv_aps * dv_qty)} total" if dv_qty else ""),
+                                         f"- **Ex-date:** {fmt_date(dv_date, date_fmt)}"])
                                     st.rerun()
 
                         with dv2:
@@ -10263,7 +10397,7 @@ if page == P_JOURNAL:
                                                       (_rg_name, _rid))
                                 _cached_load_trades.clear()
                                 _bust("_v_trades")
-                                st.success(f"Roll group '{_rg_name}' created with {len(_sel_ids_roll)} legs.")
+                                _confirm_saved(f"Roll group '{_rg_name}' created with {len(_sel_ids_roll)} legs.")
                                 st.rerun()
 
                     with roll_col2:
@@ -10484,12 +10618,10 @@ if page == P_JOURNAL:
                                     _new_usd, _new_usd is not None,
                                     get_trade_tag_ids(_opid),
                                 )
-                                st.toast(
-                                    f"{_op['ticker']} stop set to {_op_money(_new_stop)}."
+                                _confirm_saved(
+                                    f"{_op['ticker']} (ID {_opid}) stop set to {_op_money(_new_stop)}."
                                     if _new_stop is not None else
-                                    f"{_op['ticker']} stop removed.",
-                                    icon="🛑",
-                                )
+                                    f"{_op['ticker']} (ID {_opid}) stop removed.")
                                 st.session_state["_op_stay_open"] = True
                                 st.session_state["_op_stop_drop"] = [_op_stop_key]
                                 _op_stop_rev[_opid] = _op_stop_rev.get(_opid, 0) + 1
@@ -10545,10 +10677,8 @@ if page == P_JOURNAL:
                                             f"- **Realised P&L:** {fmt_price(_cp_pnl)}"
                                             + (" USD" if _opccy != "USD" else "")
                                         )
-                                    st.session_state["_trade_closed"] = {
-                                        "title": f"{_op['ticker']} closed.",
-                                        "lines": _cp_lines,
-                                    }
+                                    _confirm_saved(f"{_op['ticker']} (ID {_opid}) closed.",
+                                                   _cp_lines, closed=True)
                                     st.session_state["_op_stay_open"] = True
                                     st.rerun()
 
@@ -10736,11 +10866,10 @@ if page == P_JOURNAL:
                                                     f"{' ' + _ccy if _ccy != 'USD' else ''}")
                                     except Exception as ex:
                                         _mc_errs.append(f"- ⚠️ {e['Position']}: {ex}")
-                                st.session_state["_trade_closed"] = {
-                                    "title": f"{len(_mc_done)} position{'s' if len(_mc_done) != 1 else ''} closed.",
-                                    "lines": _mc_done + _mc_errs
-                                             + [f"- **Realised P&L:** {fmt_price(_mc_total)}"],
-                                }
+                                _confirm_saved(
+                                    f"{len(_mc_done)} position{'s' if len(_mc_done) != 1 else ''} closed.",
+                                    _mc_done + _mc_errs + [f"- **Realised P&L:** {fmt_price(_mc_total)}"],
+                                    closed=True)
                                 for _k in ("mc_select_all", "mc_pick_0", "mc_pick_1"):
                                     st.session_state.pop(_k, None)
                                 st.session_state["_mc_stay_open"] = True
@@ -10769,6 +10898,7 @@ if page == P_JOURNAL:
                 if all_same_group:
                     if sl1.button("🔓  Ungroup Spread"):
                         update_spread_group(sel_ids, None, None)
+                        _confirm_saved(f"Spread ungrouped ({len(sel_ids)} legs).")
                         st.rerun()
 
                 with sl2:
@@ -10779,6 +10909,8 @@ if page == P_JOURNAL:
                     grp = str(uuid.uuid4())[:8]
                     stype = bulk_spread_type if bulk_spread_type != "—" else None
                     update_spread_group(sel_ids, grp, stype)
+                    _confirm_saved(f"{len(sel_ids)} legs grouped as a spread"
+                                   + (f" ({stype})." if stype else "."))
                     st.rerun()
 
             if len(valid_non_group_rows) < 2:
@@ -10806,11 +10938,10 @@ if page == P_JOURNAL:
                 for tid in _tag_target_ids:
                     for tag_name in bulk_tag_names:
                         add_tag_to_trade(tid, tag_name_to_id[tag_name])
-                st.toast(
+                _confirm_saved(
                     f"Tagged {len(_tag_target_ids)} trade"
                     f"{'s' if len(_tag_target_ids) != 1 else ''}.",
-                    icon="🏷",
-                )
+                    [f"- **Tags:** {', '.join(sorted(bulk_tag_names, key=str.lower))}"])
                 st.rerun()
             st.caption("Add, delete and bulk-edit tags in ⚙️ Settings → 🏷️ Tags.")
 
@@ -13356,7 +13487,7 @@ if _sub in (S_SUMMARY, S_BREAKDOWN, S_BENCH):
                                        key="st_ticker", placeholder="All tickers")
         st_status    = sf3.selectbox("Status", ["Closed only", "All (incl. open)", "Open only"],
                                      key="st_status")
-        st_tags      = sf4.multiselect("Tags (any match)", options=sorted(tag_name_to_id.keys()),
+        st_tags      = sf4.multiselect("Tags (any match)", options=sorted(tag_name_to_id.keys(), key=str.lower),
                                        key="st_tags", placeholder="All tags")
         sf5, sf6     = st.columns([1, 2])
         st_date_col  = sf5.selectbox("Date column", ["Exit Date", "Entry Date"], key="st_datecol")
@@ -15376,23 +15507,16 @@ if _sub in (S_BROKERS, S_HEALTH):
                                     # Close-only: open fill was outside the Flex date range.
                                     # Find the existing open trade by ticker+qty and close it.
                                     if _ftd.get("close_only"):
-                                        _co_match = find_open_trade_by_ticker_qty(
+                                        _co_matches = find_open_trades_for_close(
                                             _ftd.get("ticker", ""),
                                             _ftd.get("quantity"),
                                             _ftd.get("instrument_type", "stock"),
                                             _ftd.get("expiration"),
                                             _ftd.get("strike"),
                                         )
-                                        if _co_match:
-                                            update_trade(
-                                                _co_match,
-                                                exit_date=_ftd["exit_date"],
-                                                exit_price=_ftd["exit_price"],
-                                                notes=_ftd.get("notes"),
-                                                current_stop=None,
-                                                stop_enabled=False,
-                                                tag_ids=[],
-                                            )
+                                        if _co_matches:
+                                            for _co_match in _co_matches:
+                                                _close_from_broker_fill(_co_match, _ftd)
                                             _flex_closed += 1
                                         else:
                                             _flex_errors.append(

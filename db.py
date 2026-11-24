@@ -602,6 +602,51 @@ def find_open_trade_by_ticker_qty(
     return row[0] if row else None
 
 
+
+def find_open_trades_for_close(
+    ticker: str,
+    quantity: float,
+    instrument_type: str = "stock",
+    expiration=None,
+    strike=None,
+) -> list[int]:
+    """Open trades a broker closing fill should close, when its opening fill
+    is older than the broker's history.
+
+    One open trade of exactly that size wins (find_open_trade_by_ticker_qty).
+    Failing that, the oldest open trades on the instrument whose sizes add up
+    to the fill, first in first out: a position bought in two pieces that were
+    typed in by hand (100 + 100) and sold in one 200-share fill. Returns []
+    when nothing adds up, so a partial close is never guessed at.
+    """
+    one = find_open_trade_by_ticker_qty(ticker, quantity, instrument_type, expiration, strike)
+    if one:
+        return [one]
+    if not ticker or quantity is None:
+        return []
+    qty_f = float(quantity)
+    sql = """SELECT id, quantity FROM trades
+              WHERE ticker = ?
+                AND LOWER(COALESCE(instrument_type,'stock')) = LOWER(?)
+                AND (exit_date IS NULL OR exit_date = '')"""
+    args: list = [ticker.upper().strip(), instrument_type or "stock"]
+    if expiration and strike is not None:
+        sql += " AND expiration = ? AND ABS(COALESCE(strike, 0) - ?) < 0.01"
+        args += [str(expiration)[:10], float(strike)]
+    sql += " ORDER BY entry_date, id"
+    with get_connection() as conn:
+        rows = conn.execute(sql, args).fetchall()
+    picked, total = [], 0.0
+    for r in rows:
+        picked.append(int(r["id"]) if hasattr(r, "keys") else int(r[0]))
+        total += abs(float((r["quantity"] if hasattr(r, "keys") else r[1]) or 0))
+        if abs(total - qty_f) < 0.001:
+            return picked if len(picked) > 1 else []
+        if total > qty_f:
+            break
+    return []
+
+
 if __name__ == "__main__":
     init_db()
     print(f"Database ready at {DB_PATH}")
