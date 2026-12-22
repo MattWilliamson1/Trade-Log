@@ -47,6 +47,8 @@ ROOT_FILES = [
     "reconcile.py",
     "cloud_sync.py",
     "app_log.py",
+    "yf_net.py",
+    "tos_import.py",
     "updater.py",
     "launch.py",
     "requirements.txt",

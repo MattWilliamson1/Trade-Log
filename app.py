@@ -16,6 +16,56 @@ import warnings as _warnings
 # yfinance still passes inplace=True to pandas; pandas 3 warns on every
 # download and floods the console window. Harmless — hide it.
 _warnings.filterwarnings("ignore", message=r"The inplace keyword", module=r"yfinance(\.|$)")
+try:
+    # Every Yahoo request goes through yf_net: retries, a fresh cookie when a
+    # download comes back empty, and a record of network failures.
+    import yf_net
+except Exception:                           # module missing on an old install
+    import types as _types
+    yf_net = _types.SimpleNamespace(
+        download=yf.download, Ticker=yf.Ticker, MAX_THREADS=4,
+        mark=lambda: 0, failed_since=lambda _p: False,
+        last_failure=lambda within_s=180: None, failure_message=lambda f=None: None,
+    )
+import functools as _functools
+
+
+class _YahooFailed(Exception):
+    """Carries a result out of st.cache_data so it is returned but not cached."""
+    def __init__(self, value):
+        super().__init__("Yahoo request failed; result not cached")
+        self.value = value
+
+
+def yahoo_cache(**cache_kwargs):
+    """st.cache_data for functions that call Yahoo, minus caching failures.
+
+    Plain st.cache_data kept a timed-out fetch's empty result for the whole TTL
+    (an hour for charts), so prices stayed missing long after the network was
+    back. Here, if any Yahoo network failure happens during the call, the
+    result is still returned but st.cache_data never stores it (it doesn't
+    cache calls that raise), so the next rerun tries again.
+    """
+    def decorate(fn):
+        @st.cache_data(**cache_kwargs)
+        @_functools.wraps(fn)
+        def _cached(*args, **kwargs):
+            point = yf_net.mark()
+            value = fn(*args, **kwargs)
+            if yf_net.failed_since(point):
+                raise _YahooFailed(value)
+            return value
+
+        @_functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return _cached(*args, **kwargs)
+            except _YahooFailed as e:
+                return e.value
+
+        wrapper.clear = _cached.clear
+        return wrapper
+    return decorate
 import plotly.graph_objects as go
 from pathlib import Path
 from db import init_db, get_connection, is_duplicate_trade, find_open_trade_id, find_open_trade_by_ticker_qty, find_open_trades_for_close
@@ -51,6 +101,11 @@ except Exception:
     # Optional, same rationale as the broker clients above — the Smart CSV tab
     # checks for None and falls back to the fixed-header importer.
     _csvs = None
+try:
+    import tos_import as _tos
+except Exception:
+    # Optional — Data → File Import → thinkorswim says so when it's absent.
+    _tos = None
 try:
     import cloud_sync as _cloud
 except Exception:
@@ -721,7 +776,7 @@ _SUBUNIT_DIVISOR: dict[str, float] = {"GBp": 100.0, "ZAc": 100.0, "ILA": 100.0}
 _SUBUNIT_MAJOR:   dict[str, str]   = {"GBp": "GBP",  "ZAc": "ZAR",  "ILA": "ILS"}
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@yahoo_cache(ttl=86400, show_spinner=False)
 def quote_units(symbol: str) -> tuple:
     """(divisor, currency code) describing how Yahoo quotes `symbol`.
 
@@ -736,7 +791,7 @@ def quote_units(symbol: str) -> tuple:
     if not symbol or "." not in symbol:
         return 1.0, "USD"
     try:
-        cur = str(yf.Ticker(symbol).fast_info.currency or "")
+        cur = str(yf_net.Ticker(symbol).fast_info.currency or "")
     except Exception:
         return 1.0, ""
     if cur in _SUBUNIT_DIVISOR:
@@ -759,7 +814,7 @@ def scale_quote(value, divisor: float):
         return value
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@yahoo_cache(ttl=3600, show_spinner=False)
 def usd_per_unit(code: str) -> "float | None":
     """Live USD per 1 unit of `code`, or None when no rate can be had.
 
@@ -775,7 +830,7 @@ def usd_per_unit(code: str) -> "float | None":
     if code == "USD":
         return 1.0
     try:
-        p = yf.Ticker(f"{code}USD=X").fast_info.last_price
+        p = yf_net.Ticker(f"{code}USD=X").fast_info.last_price
         return float(p) if p else None
     except Exception:
         return None
@@ -858,14 +913,14 @@ def _contract_sym(row) -> str:
 
 # ── Cached fetchers ────────────────────────────────────────────────────────────
 
-@st.cache_data(ttl=120)
+@yahoo_cache(ttl=120)
 def _yf_get_live_data(symbols: tuple) -> dict:
     """Batch-fetch live prices from Yahoo Finance in a single download call."""
     if not symbols:
         return {}
     result: dict = {}
     try:
-        raw = yf.download(
+        raw = yf_net.download(
             list(symbols), period="2d", auto_adjust=True,
             progress=False, threads=True, group_by="ticker",
         )
@@ -905,7 +960,7 @@ def _yf_get_live_data(symbols: tuple) -> dict:
         # Per-ticker fallback
         for t in symbols:
             try:
-                fi = yf.Ticker(t).fast_info
+                fi = yf_net.Ticker(t).fast_info
                 result[t] = {"price": fi.last_price, "prev_close": fi.previous_close}
             except Exception:
                 result[t] = {"price": None, "prev_close": None}
@@ -1139,7 +1194,7 @@ def _yf_close_frame(symbols: tuple, period: str):
     if not symbols:
         return out
     try:
-        raw = yf.download(list(symbols), period=period, auto_adjust=True,
+        raw = yf_net.download(list(symbols), period=period, auto_adjust=True,
                           progress=False, threads=True)
         if raw.empty:
             return out
@@ -1161,13 +1216,13 @@ def _yf_close_frame(symbols: tuple, period: str):
     return out
 
 
-@st.cache_data(ttl=120)
+@yahoo_cache(ttl=120)
 def get_underlying_spots(symbols: tuple) -> dict:
     """Latest close per symbol from Yahoo. {sym: price}. Correct multi-ticker parsing."""
     return {sym: float(s.iloc[-1]) for sym, s in _yf_close_frame(symbols, "2d").items()}
 
 
-@st.cache_data(ttl=3600)
+@yahoo_cache(ttl=3600)
 def get_historical_vol(symbols: tuple) -> dict:
     """Annualised historical volatility (decimal) per symbol from ~3 months of closes.
     Used as the volatility input for local greeks when an option market price isn't
@@ -1373,7 +1428,7 @@ def usd_to_native(amount, fx):
         return None
     return float(amount) / float(fx)
 
-@st.cache_data(ttl=3600)
+@yahoo_cache(ttl=3600)
 def get_fx_rate(native_currency: str) -> float:
     """Return the USD per 1 unit of native_currency (e.g. EUR→USD rate).
     Returns 1.0 for USD or on error."""
@@ -1383,13 +1438,13 @@ def get_fx_rate(native_currency: str) -> float:
     if not pair:
         return 1.0
     try:
-        fi = yf.Ticker(pair).fast_info
+        fi = yf_net.Ticker(pair).fast_info
         return float(fi.last_price or 1.0)
     except Exception:
         return 1.0
 
 
-@st.cache_data(ttl=86400)
+@yahoo_cache(ttl=86400)
 def get_fx_rate_at_date(native_currency: str, date_str: str) -> float:
     """Historical FX rate on a specific date. Returns 1.0 for USD or on error."""
     if native_currency == "USD":
@@ -1399,7 +1454,7 @@ def get_fx_rate_at_date(native_currency: str, date_str: str) -> float:
         return 1.0
     try:
         dt  = pd.Timestamp(date_str)
-        raw = yf.download(pair,
+        raw = yf_net.download(pair,
                           start=(dt - pd.Timedelta(days=5)).strftime("%Y-%m-%d"),
                           end=(dt + pd.Timedelta(days=2)).strftime("%Y-%m-%d"),
                           auto_adjust=True, progress=False)
@@ -1415,14 +1470,14 @@ def get_fx_rate_at_date(native_currency: str, date_str: str) -> float:
         return 1.0
 
 
-@st.cache_data(ttl=86400)
+@yahoo_cache(ttl=86400)
 def get_underlying_price_at_date(ticker: str, date_str: str) -> float | None:
     """Return the closing price of `ticker` on `date_str` (YYYY-MM-DD).
     Falls back to the nearest available close if the exact date has no data (weekend/holiday)."""
     try:
         dt   = pd.Timestamp(date_str)
         # fetch a small window around the target date
-        raw  = yf.download(
+        raw  = yf_net.download(
             ticker,
             start=(dt - pd.Timedelta(days=5)).strftime("%Y-%m-%d"),
             end=(dt + pd.Timedelta(days=2)).strftime("%Y-%m-%d"),
@@ -1443,7 +1498,7 @@ def get_underlying_price_at_date(ticker: str, date_str: str) -> float | None:
         return None
 
 
-@st.cache_data(ttl=3600)
+@yahoo_cache(ttl=3600)
 def get_highest_high_since(ticker: str, entry_date: str, exchange: str = "") -> float | None:
     """Return the highest intraday High for ticker from entry_date through today.
 
@@ -1454,7 +1509,7 @@ def get_highest_high_since(ticker: str, entry_date: str, exchange: str = "") -> 
     sym = _yf_symbol(ticker, exchange)
     try:
         today = pd.Timestamp.today().strftime("%Y-%m-%d")
-        raw   = yf.download(sym, start=entry_date, end=today,
+        raw   = yf_net.download(sym, start=entry_date, end=today,
                              auto_adjust=True, progress=False)
         if raw.empty:
             return None
@@ -1473,16 +1528,16 @@ def _naive_days(idx) -> pd.DatetimeIndex:
     return idx.normalize()
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@yahoo_cache(ttl=86400, show_spinner=False)
 def _split_history(symbol: str) -> pd.Series:
     try:
-        s = yf.Ticker(symbol).splits
+        s = yf_net.Ticker(symbol).splits
         return s if s is not None else pd.Series(dtype=float)
     except Exception:
         return pd.Series(dtype=float)
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@yahoo_cache(ttl=86400, show_spinner=False)
 def _traded_daily_range(symbol: str, start: str, end: str) -> pd.DataFrame:
     """Daily High/Low for `symbol` from start through end (inclusive), in the
     prices it actually traded at on each day.
@@ -1494,7 +1549,7 @@ def _traded_daily_range(symbol: str, start: str, end: str) -> pd.DataFrame:
     call from worker threads."""
     try:
         end_x = (pd.Timestamp(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-        raw = yf.Ticker(symbol).history(start=start, end=end_x,
+        raw = yf_net.Ticker(symbol).history(start=start, end=end_x,
                                         auto_adjust=False, actions=False)
         if raw is None or raw.empty:
             return pd.DataFrame()
@@ -1587,7 +1642,7 @@ def peak_prices(df: pd.DataFrame) -> list:
         return list(pool.map(trade_peak_price, rows))
 
 
-@st.cache_data(ttl=30)
+@yahoo_cache(ttl=30)
 def _get_single_live_price(ticker: str, exchange: str = "") -> float | None:
     """Fast single-ticker price lookup for trade-entry forms (30-second cache).
 
@@ -1597,24 +1652,24 @@ def _get_single_live_price(ticker: str, exchange: str = "") -> float | None:
     arithmetic against a stored price wants `quote_to_usd` instead."""
     sym = _yf_symbol(ticker, exchange)
     try:
-        p = yf.Ticker(sym).fast_info.last_price
+        p = yf_net.Ticker(sym).fast_info.last_price
         return scale_quote(float(p), quote_divisor(sym)) if p else None
     except Exception:
         return None
 
 
-@st.cache_data(ttl=3600)
+@yahoo_cache(ttl=3600)
 def validate_ticker(ticker: str, exchange: str = "") -> bool:
     try:
-        return yf.Ticker(_yf_symbol(ticker, exchange)).fast_info.last_price is not None
+        return yf_net.Ticker(_yf_symbol(ticker, exchange)).fast_info.last_price is not None
     except Exception:
         return False
 
 
-@st.cache_data(ttl=3600)
+@yahoo_cache(ttl=3600)
 def get_ticker_info(ticker: str, exchange: str = "") -> dict | None:
     try:
-        info = yf.Ticker(_yf_symbol(ticker, exchange)).info
+        info = yf_net.Ticker(_yf_symbol(ticker, exchange)).info
         name = info.get("longName") or info.get("shortName")
         exch = info.get("fullExchangeName") or info.get("exchange")
         return {
@@ -1627,15 +1682,15 @@ def get_ticker_info(ticker: str, exchange: str = "") -> dict | None:
         return None
 
 
-@st.cache_data(ttl=86400)
+@yahoo_cache(ttl=86400)
 def get_ticker_sector(ticker: str, exchange: str = "") -> str | None:
     try:
-        return yf.Ticker(_yf_symbol(ticker, exchange)).info.get("sector")
+        return yf_net.Ticker(_yf_symbol(ticker, exchange)).info.get("sector")
     except Exception:
         return None
 
 
-@st.cache_data(ttl=86400)
+@yahoo_cache(ttl=86400)
 def get_ticker_metadata(tickers: tuple) -> dict:
     if not tickers:
         return {}
@@ -1643,7 +1698,7 @@ def get_ticker_metadata(tickers: tuple) -> dict:
                   "atr14": None, "correlation_spy": None} for t in tickers}
     all_dl = list(set(list(tickers) + ([] if "SPY" in tickers else ["SPY"])))
     try:
-        raw = yf.download(all_dl, period="1y", auto_adjust=True, progress=False)
+        raw = yf_net.download(all_dl, period="1y", auto_adjust=True, progress=False)
         if isinstance(raw.columns, pd.MultiIndex):
             close_df = raw["Close"]
             high_df  = raw["High"]
@@ -1677,7 +1732,7 @@ def get_ticker_metadata(tickers: tuple) -> dict:
         pass
     def _fetch_info(t):
         try:
-            info = yf.Ticker(t).info
+            info = yf_net.Ticker(t).info
             return t, {
                 "sector":   info.get("sector"),
                 "industry": info.get("industry"),
@@ -1686,20 +1741,20 @@ def get_ticker_metadata(tickers: tuple) -> dict:
         except Exception:
             return t, {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=yf_net.MAX_THREADS) as pool:
         for t, info_data in pool.map(_fetch_info, tickers):
             result[t].update(info_data)
     return result
 
 
-@st.cache_data(ttl=3600)
+@yahoo_cache(ttl=3600)
 def load_chart_data(ticker: str, start: str, end: str) -> pd.DataFrame:
     """OHLCV for a Yahoo symbol, priced in the major currency unit.
 
     `ticker` is a Yahoo symbol, so a non-US listing needs its suffix (SHEL.L).
     Price columns are scaled out of any subunit quote; Volume is left alone."""
     try:
-        raw = yf.download(ticker, start=start, end=end, auto_adjust=True, progress=False)
+        raw = yf_net.download(ticker, start=start, end=end, auto_adjust=True, progress=False)
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
         div = quote_divisor(ticker)
@@ -1713,17 +1768,17 @@ def load_chart_data(ticker: str, start: str, end: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=3600)
+@yahoo_cache(ttl=3600)
 def fetch_next_earnings(ticker: str) -> str | None:
     """Return next earnings date (ISO string) for ticker, or None."""
     try:
-        info = yf.Ticker(ticker).info
+        info = yf_net.Ticker(ticker).info
         ts = info.get("earningsTimestamp") or info.get("earningsTimestampStart")
         if ts:
             dt = pd.Timestamp(ts, unit="s").date()
             if dt >= pd.Timestamp.today().date():
                 return str(dt)
-        cal = yf.Ticker(ticker).calendar
+        cal = yf_net.Ticker(ticker).calendar
         if cal is not None:
             today_d = pd.Timestamp.today().date()
             if isinstance(cal, dict):
@@ -1748,12 +1803,12 @@ def fetch_next_earnings(ticker: str) -> str | None:
     return None
 
 
-@st.cache_data(ttl=3600)
+@yahoo_cache(ttl=3600)
 def fetch_risk_free_rate() -> float:
     """Return the current annualised risk-free rate (decimal) from yfinance ^IRX (3-month T-bill).
     Falls back to 4.50% if the feed is unavailable."""
     try:
-        raw = yf.download("^IRX", period="5d", auto_adjust=True, progress=False)
+        raw = yf_net.download("^IRX", period="5d", auto_adjust=True, progress=False)
         if not raw.empty:
             close = raw["Close"].dropna()
             if not close.empty:
@@ -1763,11 +1818,11 @@ def fetch_risk_free_rate() -> float:
     return 0.045  # 4.50% default
 
 
-@st.cache_data(ttl=3600)
+@yahoo_cache(ttl=3600)
 def compute_benchmark_stats(ticker: str, start_date: str, end_date: str) -> dict:
     """Annualised Sharpe, Sortino, Calmar for a benchmark over a date range."""
     try:
-        raw = yf.download(ticker, start=start_date, end=end_date,
+        raw = yf_net.download(ticker, start=start_date, end=end_date,
                           auto_adjust=True, progress=False)
         if raw.empty:
             return {}
@@ -1968,7 +2023,7 @@ def fetch_benchmark_data(tickers: list, start_date: str):
 
     fetch_from = min_cached if min_cached else (start_date or "2015-01-01")
     try:
-        raw = yf.download(tickers, start=fetch_from, auto_adjust=True, progress=False)
+        raw = yf_net.download(tickers, start=fetch_from, auto_adjust=True, progress=False)
         if isinstance(raw.columns, pd.MultiIndex):
             close_df = raw["Close"]
         elif len(tickers) == 1:
@@ -4862,6 +4917,9 @@ def _smart_csv_import(dayfirst: bool):
         return
 
     raw = up.getvalue()
+    if _tos is not None and _tos.is_tos_statement(raw):
+        st.info("This looks like a thinkorswim Account Statement. The **🟩 thinkorswim** "
+                "tab reads it exactly, spreads and open/close included.")
     sig = f"{up.name}:{len(raw)}"
     if st.session_state.get("_scsv_sig") != sig:
         try:
@@ -5039,6 +5097,318 @@ def _smart_csv_import(dayfirst: bool):
         st.session_state["_scsv_result"] = {"counts": counts, "ccy_skipped": _ccy_skipped}
         st.session_state.pop("_scsv_sig", None)      # force a fresh read on the next upload
         st.rerun()
+
+
+# ── thinkorswim import: Account Statement CSV or order-screen screenshot ─────
+# tos_import turns either source into review rows (one per order leg). They are
+# shown in an editable table, because a screenshot is read by OCR and an order
+# screen shows limit prices, not fills: the student checks the rows against
+# their screen, fixes anything, and only then are they paired into trades.
+
+_TOS_CLOSE_ERR = ("but the opening fill is before the 'From' date and the log has no "
+                  "open trade of that size. Fetch from an earlier date to bring in both sides")
+
+
+def _tos_instrument(r: dict) -> tuple:
+    """(ticker, instrument_type, expiration ISO, strike) of a review row, as stored."""
+    itype = {"Put": "option", "Call": "option", "Future": "future"}.get(r.get("Type"), "stock")
+    exp = pd.to_datetime(r.get("Expiration"), errors="coerce") if itype == "option" else None
+    exp = exp.date().isoformat() if exp is not None and not pd.isna(exp) else None
+    strike = r.get("Strike") if itype == "option" else None
+    strike = float(strike) if strike is not None and not pd.isna(strike) else None
+    return str(r.get("Symbol") or "").strip().upper(), itype, exp, strike
+
+
+def _tos_check_log(rows: list) -> str:
+    """Duplicate check: compare each review row with the log; fill "In your log".
+
+    Exact matches are unticked, so importing the same screenshot or statement
+    twice adds nothing. Near matches (same instrument and size within a few
+    days, a trade perhaps typed in by hand) stay ticked but are flagged for the
+    student to decide. Returns a one-line summary.
+    """
+    with get_connection() as conn:
+        log = [dict(r) for r in conn.execute(
+            "SELECT id, ticker, LOWER(COALESCE(instrument_type,'stock')) AS itype, expiration, "
+            "strike, quantity, entry_date, entry_price, exit_date, exit_price, "
+            "LOWER(COALESCE(side,'long')) AS side FROM trades").fetchall()]
+
+    def same(t, inst):
+        tk, it, ex, stk = inst
+        return (t["ticker"] == tk and t["itype"] == it
+                and (it != "option" or (str(t["expiration"] or "")[:10] == ex
+                                        and abs(float(t["strike"] or 0) - (stk or 0)) < 0.01)))
+
+    def ids(ts):
+        return ", ".join(f"#{t['id']}" for t in ts[:3]) + (" …" if len(ts) > 3 else "")
+
+    opening_here = {_tos_instrument(r) for r in rows
+                    if r.get("Open/Close") == "TO OPEN" and r.get("Import")}
+    exact = similar = 0
+    for r in rows:
+        if r.get("Status") not in ("", None, "FILLED", "POSITION"):
+            r["In your log"] = ""          # working/canceled: never imported, not checked
+            continue
+        inst = _tos_instrument(r)
+        mine = [t for t in log if same(t, inst)]
+        open_ = [t for t in mine if not t["exit_date"]]
+        qty = float(r.get("Qty") or 0)
+        side = "short" if r.get("Side") == "SELL" else "long"
+        d = pd.to_datetime(r.get("Date"), errors="coerce")
+        d = None if pd.isna(d) else d.date()
+        note = ""
+        if r.get("Status") == "POSITION":
+            held = sum(abs(float(t["quantity"] or 0)) for t in open_ if t["side"] == side)
+            other = [t for t in open_ if t["side"] != side]
+            if held and abs(held - qty) < 1e-6:
+                note, r["Import"] = f"✔ already open in your log ({ids(open_)})", False
+                exact += 1
+            elif held:
+                note = (f"⚠ your log has {held:g} open, the screen shows {qty:g}: "
+                        f"set Qty to the difference to add just that")
+                r["Import"] = False
+                similar += 1
+            elif other:
+                note = f"⚠ your log holds this the other way round ({ids(other)})"
+                similar += 1
+            else:
+                note = "new"
+        elif r.get("Open/Close") == "TO OPEN":
+            dup = [t for t in mine if d and str(t["entry_date"])[:10] == d.isoformat()
+                   and abs(abs(float(t["quantity"] or 0)) - qty) < 1e-6
+                   and r.get("Price") is not None and not pd.isna(r.get("Price"))
+                   and abs(float(t["entry_price"] or 0) - float(r["Price"])) < 1e-4]
+            near = [t for t in mine if d and t["entry_date"]
+                    and abs((pd.to_datetime(t["entry_date"]).date() - d).days) <= 3
+                    and abs(abs(float(t["quantity"] or 0)) - qty) < 1e-6]
+            if dup:
+                note, r["Import"] = f"✔ already in your log ({ids(dup)})", False
+                exact += 1
+            elif near:
+                note = (f"⚠ similar trade {ids(near)} opened "
+                        f"{fmt_date(near[0]['entry_date'])}: possible duplicate")
+                similar += 1
+            else:
+                note = "new"
+        else:
+            done = [t for t in mine if d and str(t["exit_date"] or "")[:10] == d.isoformat()
+                    and abs(abs(float(t["quantity"] or 0)) - qty) < 1e-6]
+            if done:
+                note, r["Import"] = f"✔ already closed in your log ({ids(done)})", False
+                exact += 1
+            elif open_:
+                note = f"closes {ids(open_)}"
+            elif inst in opening_here:
+                note = "closes a line above"
+            else:
+                note = "⚠ nothing open in your log to close"
+                similar += 1
+        r["In your log"] = note
+    bits = []
+    if exact:
+        bits.append(f"{exact} line(s) already in your log, so left unticked")
+    if similar:
+        bits.append(f"{similar} to look at (marked ⚠ in **In your log**)")
+    return "Duplicate check: " + ("; ".join(bits) if bits else "nothing here is in your log yet") + "."
+
+
+def _tos_review_and_import(rows: list, messages: list, source_label: str, key: str,
+                           dupe_note: str = ""):
+    """Editable review table for tos_import rows, then sign-off and Import."""
+    for m in messages:
+        st.info(m)
+    if not rows:
+        return
+    if dupe_note:
+        st.markdown(dupe_note)
+    df = pd.DataFrame(rows)
+    for c in ("Date", "Expiration"):
+        df[c] = pd.to_datetime(df[c], errors="coerce").dt.date
+    edited = st.data_editor(
+        df,
+        key=f"{key}_editor",
+        hide_index=True,
+        num_rows="fixed",
+        width="stretch",
+        column_order=_tos.REVIEW_COLUMNS,
+        column_config={
+            "Import":     st.column_config.CheckboxColumn("Import", width="small",
+                              help="Untick a line to leave it out."),
+            "Date":       st.column_config.DateColumn("Date", format="YYYY-MM-DD"),
+            "Time":       st.column_config.TextColumn("Time", disabled=True, width="small"),
+            "Side":       st.column_config.SelectboxColumn("Side", options=["BUY", "SELL"],
+                                                           required=True, width="small"),
+            "Open/Close": st.column_config.SelectboxColumn(
+                              "Open/Close", options=["TO OPEN", "TO CLOSE"], required=True,
+                              help="TO OPEN starts or adds to a position; TO CLOSE "
+                                   "reduces one (a SELL TO CLOSE ends a long, a BUY "
+                                   "TO CLOSE ends a short)."),
+            "Qty":        st.column_config.NumberColumn("Qty", min_value=0.0, format="%g",
+                              help="Shares, or contracts for an option."),
+            "Symbol":     st.column_config.TextColumn("Symbol"),
+            "Type":       st.column_config.SelectboxColumn(
+                              "Type", options=["Stock", "Call", "Put", "Future"], required=True),
+            "Expiration": st.column_config.DateColumn("Expiration", format="YYYY-MM-DD"),
+            "Strike":     st.column_config.NumberColumn("Strike", format="%g"),
+            "Price":      st.column_config.NumberColumn(
+                              "Price", min_value=0.0, format="%.4f",
+                              help="Per share, or per contract as quoted (0.10, not 10.00). "
+                                   "For a position, its average cost (Trade Price)."),
+            "Status":     st.column_config.TextColumn("Status", disabled=True, width="small"),
+            "In your log": st.column_config.TextColumn(
+                              "In your log", disabled=True, width="medium",
+                              help="Duplicate check against the trades already in this log."),
+            "Check":      st.column_config.TextColumn("Check", disabled=True, width="large"),
+        },
+    )
+    recs = edited.to_dict("records")
+    for r in recs:
+        if isinstance(r.get("Symbol"), str):
+            r["Symbol"] = r["Symbol"].strip().upper()
+    ticked = [r for r in recs if r.get("Import")]
+
+    # Positions carry no date: one date for all of them, picked here.
+    fallback = None
+    if any(r.get("Status") == "POSITION" and r.get("Import")
+           and pd.isna(pd.to_datetime(r.get("Date"), errors="coerce")) for r in recs):
+        fallback = st.date_input(
+            "Entry date for positions with no date", value=None, key=f"{key}_posdate",
+            max_value=pd.Timestamp.today().date(), format="YYYY-MM-DD",
+            help="The Positions panel doesn't show when you opened a position. Use the "
+                 "real date if you know it (type it into the Date column for any that "
+                 "differ); your stats use it for holding time.")
+
+    problems = _tos.validate_rows(recs, fallback)
+    for p in problems:
+        st.warning(p)
+
+    trades, tmsgs = (_tos.rows_to_trades(recs, source_label, fallback) if ticked and not problems
+                     else ([], []))
+    if trades:
+        n_open = sum(1 for t in trades if not t.get("exit_date"))
+        n_closed = sum(1 for t in trades if t.get("exit_date") and not t.get("close_only"))
+        n_co = sum(1 for t in trades if t.get("close_only"))
+        st.caption(" · ".join(filter(None, [
+            f"{len(ticked)} line(s) ticked",
+            f"{n_open} open trade(s)" if n_open else "",
+            f"{n_closed} closed trade(s)" if n_closed else "",
+            f"{n_co} close(s) of trades already in your log" if n_co else "",
+        ])))
+        for m in tmsgs:
+            st.caption(m)
+
+    # Student sign-off: nothing imports until they confirm they checked it.
+    # Keyed to the file, so a new upload always asks again.
+    signed = st.checkbox(
+        "✍️  I've checked every ticked line against my screen and it's right.",
+        key=f"{key}_signoff_{st.session_state.get('_tos_sig', '')}",
+        disabled=not trades,
+        help="Required. The import is only as good as what was read, so give each "
+             "line a look first. Your sign-off is recorded in each trade's notes.")
+
+    if st.button("📥  Import ticked lines", type="primary", key=f"{key}_go",
+                 disabled=not (trades and signed)):
+        stamp = f"signed off {pd.Timestamp.today().date().isoformat()}"
+        for td in trades:
+            td["native_currency"], td["fx_rate_entry"], td["fx_rate_exit"] = "USD", 1.0, 1.0
+            td["notes"] = f"{td.get('notes') or ''} · {stamp}".strip(" ·")
+        counts = import_parsed_trades(trades)
+        counts["errors"] = [e.replace(_TOS_CLOSE_ERR, "but the log has no open trade of "
+                                      "that size to close") for e in counts["errors"]]
+        park_import_result("_tos_import_result", counts)
+        # Re-read the file next run: the duplicate check then marks what just
+        # went in, so the same lines can't be imported twice by accident.
+        st.session_state.pop("_tos_sig", None)
+        st.session_state.pop(f"{key}_editor", None)
+        st.rerun()
+
+
+def _tos_import_ui():
+    """Data → File Import → thinkorswim."""
+    show_import_result("_tos_import_result")
+
+    src = st.radio(
+        "Import from", ["📄  Account Statement (CSV)", "📸  Screenshot  ·  Beta"],
+        horizontal=True, key="tos_src", label_visibility="collapsed")
+    is_shot = src.startswith("📸")
+
+    if not is_shot:
+        st.markdown(
+            "In thinkorswim open **Monitor → Account Statement**, set the dates, then use "
+            "the menu at the top right of the statement → **Export to File** (CSV). Works "
+            "for paperMoney too. This gives each trade's **actual fill price**, spreads "
+            "included.")
+        up = st.file_uploader("Account Statement CSV", type=["csv"], key="tos_csv_up")
+    else:
+        st.markdown(
+            "Drop in a screenshot and Trade Log works out what it shows: an order list "
+            "(**Order History**, the **Filled** tab, **Account Statement → Trade History**), "
+            "the **Positions** panel, or both. Include the column headers. Working and "
+            "canceled orders are read but left unticked, and every line is checked against "
+            "your log for duplicates.")
+        ok, why = _tos.ocr_available()
+        if not ok:
+            # Normally installed from requirements.txt; this covers a copy whose
+            # update couldn't run pip (see updater.pip_install).
+            st.warning("The screenshot reader isn't set up in this copy of Trade Log yet. "
+                       "It's a one-time download of about 80 MB.")
+            if st.button("⬇  Set up the screenshot reader", key="tos_ocr_install",
+                         disabled=not hasattr(_upd, "pip_install")):
+                with st.spinner("Downloading and installing — this can take a few minutes…"):
+                    _ok, _err = _upd.pip_install(["rapidocr-onnxruntime>=1.3"])
+                if _ok:
+                    import importlib
+                    importlib.invalidate_caches()
+                    applog("INFO", "Import", "Screenshot reader installed")
+                    st.rerun()
+                st.error("Setup didn't finish. The Account Statement CSV works without it.")
+                st.code(_err or "", language=None)
+                applog("ERROR", "Import", "Screenshot reader install failed", _err or "")
+            st.caption(f"Details: {why}")
+            return
+        up = st.file_uploader("Screenshot", type=["png", "jpg", "jpeg", "webp", "bmp"],
+                              key="tos_img_up")
+    if not up:
+        return
+
+    raw = up.getvalue()
+    sig = f"{'img' if is_shot else 'csv'}:{up.name}:{len(raw)}"
+    if st.session_state.get("_tos_sig") != sig:
+        try:
+            if is_shot:
+                with st.spinner("Reading the screenshot…"):
+                    rows, msgs, meta = _tos.read_screenshot(raw)
+            else:
+                rows, msgs, meta = _tos.parse_statement_csv(raw)
+        except Exception as e:
+            st.error(f"Could not read this file: {e}")
+            applog("ERROR", "Import", f"thinkorswim import could not read {up.name}", str(e))
+            return
+        dupe_note = _tos_check_log(rows) if rows else ""
+        st.session_state.update({"_tos_sig": sig, "_tos_rows": rows,
+                                 "_tos_msgs": msgs, "_tos_meta": meta,
+                                 "_tos_dupe": dupe_note})
+        st.session_state.pop("tos_review_editor", None)
+
+    rows = st.session_state.get("_tos_rows") or []
+    msgs = st.session_state.get("_tos_msgs") or []
+    meta = st.session_state.get("_tos_meta") or {}
+
+    if is_shot:
+        with st.expander("Screenshot", expanded=False):
+            st.image(raw)
+            if meta.get("text"):
+                st.caption("What was read:")
+                st.code("\n".join(meta["text"]), language=None)
+        st.caption("Check every line against your screenshot before importing: it was read "
+                   "by OCR, so a misread digit is possible.")
+        label = "thinkorswim screenshot"
+    else:
+        label = "thinkorswim Account Statement"
+        if meta.get("section"):
+            st.caption(f"Read from the statement's **{meta['section']}**.")
+    _tos_review_and_import(rows, msgs, label, "tos_review",
+                           st.session_state.get("_tos_dupe", ""))
 
 
 # ── Export for Review (PDF report) ────────────────────────────────────────────
@@ -7218,6 +7588,11 @@ with st.sidebar:
                 _last = max(filter(None, [_cs_sb.get("last_push"), _cs_sb.get("last_pull"),
                                           _cs_sb.get("last_check")]), default=None)
                 st.caption(f"☁️ Synced {_cloud_when(_last)}")
+    # Yahoo failures used to be silent: prices, charts and stats just came up
+    # blank. Say so while it's happening (any failure in the last 3 minutes).
+    _yf_msg = yf_net.failure_message()
+    if _yf_msg:
+        st.caption("📉 ⚠️ Can't reach Yahoo Finance — prices may be missing", help=_yf_msg)
     # Version, update check and the changelog used to be three stacked sidebar
     # items; they're one quiet line now. Only an available update — the one
     # thing here that wants a click — still gets the loud banner below.
@@ -7719,7 +8094,7 @@ if page == P_JOURNAL:
     if _nt_col.button("➕  New Trade", type="primary", width="stretch", key="jr_new_trade"):
         st.session_state["_show_add_trade"] = True
     if _imp_col.button("📥  Import", width="stretch", key="jr_import",
-                       help="Import trades from a CSV or your broker — opens 🔗 Data"):
+                       help="Import trades from a CSV, a thinkorswim statement or screenshot, or your broker — opens 🔗 Data"):
         _goto(P_DATA, S_IMPORT)
     lookup_val = tl_col.text_input(
         "🔍 Ticker Lookup",
@@ -7915,7 +8290,12 @@ if page == P_JOURNAL:
                 s_ticker = _at_ticker
                 with st.container(border=True, key="add_need_fields"):
                     st.caption("● Required to log a trade")
-                    c1, c2, c3, c4 = st.columns([1, 1, 1, 0.75])
+                    c0, c1, c2, c3, c4 = st.columns([0.7, 1, 1, 1, 0.75])
+                    stock_side  = c0.selectbox(
+                        "Side", ["Long", "Short"], key="add_stock_side",
+                        help="Long: bought to open, profits as price rises. "
+                             "Short: sold to open, profits as price falls — "
+                             "put the stop above the entry.")
                     entry_date  = c1.date_input("Entry Date *")
                     quantity    = c2.number_input("Quantity *", min_value=0.0, step=1.0, format="%.4f", value=None,
                                                   help="Fractional shares are supported (e.g. 2.5).")
@@ -8045,7 +8425,9 @@ if page == P_JOURNAL:
             # ── FUTURE ──────────────────────────────────────────────────────
             else:
                 s_ticker = _at_ticker
-                fc1, fc2, fc3 = st.columns(3)
+                fc0, fc1, fc2, fc3 = st.columns([0.8, 1, 1, 1])
+                fut_side     = fc0.selectbox("Side", ["Long", "Short"], key="add_fut_side",
+                                             help="Long: bought to open. Short: sold to open.")
                 fut_mult     = fc1.number_input("Multiplier *", value=50.0, step=1.0, format="%.0f",
                                                help="Contract multiplier (ES=50, NQ=20, CL=1000…)")
                 quantity     = fc2.number_input("Contracts *", min_value=0.0, step=1.0, format="%.0f", value=None)
@@ -8079,9 +8461,17 @@ if page == P_JOURNAL:
                         st.error(_exit_before_entry_msg(entry_date, exit_date))
                     elif _trailing_en and not _add_trail_amount:
                         st.error("Enter a **Trail Amount** above zero, or untick **Trailing Stop**.")
+                    elif (stop_enabled and opening_stop and entry_price
+                          and ((stock_side == "Long" and opening_stop >= entry_price)
+                               or (stock_side == "Short" and opening_stop <= entry_price))):
+                        st.error(
+                            f"The stop is on the wrong side for a {stock_side.lower()}: it must be "
+                            + ("below" if stock_side == "Long" else "above")
+                            + " the entry price. Check **Side** or the **Stop Loss**.")
                     else:
                         try:
                             t       = s_ticker.upper().strip()
+                            _stock_side = "short" if stock_side == "Short" else "long"
                             sel_ids = [tag_name_to_id[n] for n in sel_tag_names]
                             # The picker owns the conversion: prices were typed in
                             # _cur_nat, so multiply by that date's USD-per-native rate
@@ -8112,6 +8502,7 @@ if page == P_JOURNAL:
                                 native_to_usd(opening_stop, _fx_entry) if opening_stop else None,
                                 sel_ids,
                                 instrument_type="stock",
+                                side=_stock_side,
                                 commission=float(stock_commission) if stock_commission else 0.0,
                                 account_name=stock_account,
                                 native_currency=_cur_nat,
@@ -8136,6 +8527,7 @@ if page == P_JOURNAL:
                                     f"  (rate {_fx_entry:.4f})"
                                 )
                             _conf_lines = [
+                                f"- **Side:** {stock_side}",
                                 f"- **Quantity:** {fmt_qty(quantity)}",
                                 f"- **Entry:** {_conf_entry} on {fmt_date(entry_date, date_fmt)}",
                             ]
@@ -8264,12 +8656,14 @@ if page == P_JOURNAL:
                                 notes or None,
                                 False, None, sel_ids,
                                 instrument_type="future",
+                                side="short" if fut_side == "Short" else "long",
                                 multiplier=float(fut_mult),
                                 commission=float(fut_commission) if fut_commission else 0.0,
                                 account_name=fut_account,
                                 plan_id=_add_plan_id,
                             )
                             _fut_lines = [
+                                f"- **Side:** {fut_side}",
                                 f"- **Contracts:** {fmt_qty(quantity)}",
                                 f"- **Entry:** {fmt_price(entry_price)} on {fmt_date(entry_date, date_fmt)}",
                             ]
@@ -11027,10 +11421,14 @@ if page == P_JOURNAL:
                          "Stan Weinstein's default is ~52 weeks (≈200 trading days).",
                     )
 
+                _yf_point = yf_net.mark()
                 chart_df = load_chart_data(chart_ticker, chart_start, chart_end)
 
                 if chart_df.empty:
-                    st.warning(f"No price data found for {chart_ticker}.")
+                    st.warning(
+                        yf_net.failure_message() if yf_net.failed_since(_yf_point)
+                        else f"No price data found for {chart_ticker}."
+                    )
                 else:
                     fig = go.Figure()
 
@@ -11557,7 +11955,7 @@ if page == P_PLAN and _sub in (S_CALC, S_ALLOC):
                 if atr_ticker.strip():
                     try:
                         _atr_sym = atr_ticker.strip().upper()
-                        _atr_raw = yf.download(_atr_sym,
+                        _atr_raw = yf_net.download(_atr_sym,
                                                period=f"{atr_period + 10}d",
                                                auto_adjust=True, progress=False)
                         if isinstance(_atr_raw.columns, pd.MultiIndex):
@@ -11887,8 +12285,15 @@ if _sub == S_IMPORT:
     with st.container():
         # Two importers side by side while the smart one earns its keep: the
         # fixed-header path is unchanged and still the one to fall back to.
-        _smart_tab, _fixed_tab = st.tabs(
-            ["✨  Any CSV  ·  Beta", "📋  Trade Log headers"])
+        _smart_tab, _tos_tab, _fixed_tab = st.tabs(
+            ["✨  Any CSV  ·  Beta", "🟩  thinkorswim", "📋  Trade Log headers"])
+
+        with _tos_tab:
+            if _tos is None:
+                st.info("thinkorswim import is unavailable in this build — use the "
+                        "**Any CSV** tab.")
+            else:
+                _tos_import_ui()
 
         with _smart_tab:
             if _csvs is None:
@@ -12931,10 +13336,10 @@ if _sub == S_PLAN:
         st.session_state.setdefault(_k, _v)
 
     # ── live price helper with 60 s auto-refresh ──────────────────────────────
-    @st.cache_data(ttl=60, show_spinner=False)
+    @yahoo_cache(ttl=60, show_spinner=False)
     def _tp_fetch_price(ticker: str):
         try:
-            raw = yf.download(ticker, period="2d", auto_adjust=True, progress=False)
+            raw = yf_net.download(ticker, period="2d", auto_adjust=True, progress=False)
             closes = raw["Close"].dropna() if not isinstance(raw.columns, pd.MultiIndex) else raw["Close"][ticker].dropna()
             if len(closes) >= 1:
                 _div  = quote_divisor(ticker)
@@ -12945,10 +13350,10 @@ if _sub == S_PLAN:
             pass
         return None, None
 
-    @st.cache_data(ttl=3600, show_spinner=False)
+    @yahoo_cache(ttl=3600, show_spinner=False)
     def _tp_fetch_earnings(ticker: str):
         try:
-            t = yf.Ticker(ticker)
+            t = yf_net.Ticker(ticker)
             cal = t.calendar
             if cal is None:
                 return None
@@ -12992,6 +13397,7 @@ if _sub == S_PLAN:
     # Live price display
     _tp_ticker = st.session_state["tp_ticker"]
     if _tp_ticker:
+        _tp_yf_point = yf_net.mark()
         _tp_price, _tp_prev = _tp_fetch_price(_tp_ticker)
         if _tp_price is not None:
             _tp_chg    = _tp_price - _tp_prev
@@ -13006,7 +13412,10 @@ if _sub == S_PLAN:
                 unsafe_allow_html=True,
             )
         else:
-            _tp_c3.warning(f"No price data for {_tp_ticker}")
+            _tp_c3.warning(
+                "Couldn't reach Yahoo Finance" if yf_net.failed_since(_tp_yf_point)
+                else f"No price data for {_tp_ticker}"
+            )
 
         # Earnings date
         _tp_earnings = _tp_fetch_earnings(_tp_ticker)

@@ -6,6 +6,15 @@ bullet: CI refuses the push otherwise, and the in-app update prompt shows
 these bullets to anyone updating. Entries before 2026-09-24 were rebuilt
 from the commit history.
 
+## 2026-12-21
+- New thinkorswim import on Data → File Import (also works for paperMoney). Upload your Account Statement CSV (Monitor → Account Statement → Export to File) to bring in your trades with their real fill prices, spreads included, with buys and sells paired into trades by open/close
+- Screenshot import (beta): drop in a thinkorswim screenshot and Trade Log works out whether it shows an order list, your Positions panel, or both. Filled orders become trades; working and canceled orders are read but left out; each position becomes an open trade at its average cost, on an entry date you pick
+- Every line is checked against your log before import: anything already there is unticked, so the same screenshot or statement can't go in twice, and near matches (a trade you may have typed in by hand, a position with a different size) are flagged for you to decide
+- You check and sign off on what was read before anything imports: tick or untick lines, fix any value in the table, then confirm. Your sign-off is noted on each imported trade
+- The screenshot reader installs with this update (about 80 MB). If it didn't, the screenshot tab has a one-click button to set it up
+- Updates now install new add-ons reliably on Windows. Before, an update that needed one could finish without installing it
+- Prices from Yahoo Finance are more reliable on slow connections: fewer requests at once, longer timeouts and an automatic retry, and a failed lookup is no longer remembered, so prices come back as soon as the connection does
+
 ## 2026-11-24
 - Every save in the Journal's action bar (Edit, Add / Exit Lots, Dividend, Roll, Close / Stops, Spread, Tag) now shows a confirmation you have to click OK on. Your table selection is cleared after each save, so a second click can no longer save onto the next trade in the list by mistake. Pick the next trade, check its ticker and date, then save
 - Add to Position and Exit in Pieces stay on the same trade after you save, instead of jumping to the first trade in the list

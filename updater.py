@@ -18,6 +18,8 @@ SOURCE_FILES = [
     "reconcile.py",
     "cloud_sync.py",
     "app_log.py",
+    "yf_net.py",
+    "tos_import.py",
     "launch.py",
     "requirements.txt",
     "updater.py",
@@ -62,6 +64,41 @@ def fetch_missing_source_files() -> list:
         except Exception:
             continue
     return fetched
+
+
+def _uv_binary() -> "str | None":
+    """The uv the installer used, if it is still beside the app (or on PATH)."""
+    import shutil
+    for cand in (APP_DIR / "_uv" / "uv.exe", APP_DIR / "_uv" / "uv"):
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("uv")
+
+
+def pip_install(args: list, timeout: int = 900) -> "tuple[bool, str]":
+    """`pip install <args>` into the Python running the app; (ok, error text).
+
+    The installers build the venv with uv, which puts no pip in it, so
+    `python -m pip` fails there. uv itself is the fallback: the Windows
+    installer leaves it in _uv/ beside the app.
+    """
+    has_pip = subprocess.run([sys.executable, "-m", "pip", "--version"],
+                             capture_output=True, text=True).returncode == 0
+    if has_pip:
+        cmd = [sys.executable, "-m", "pip", "install", *args]
+    else:
+        uv = _uv_binary()
+        if not uv:
+            return False, ("This copy of Python has no pip, and uv was not found "
+                           "beside the app to install with instead.")
+        cmd = [uv, "pip", "install", *args, "--python", sys.executable]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        return False, str(e)
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or "").strip()[-3000:]
+    return True, ""
 
 
 def get_local_version() -> str:
@@ -212,13 +249,9 @@ def download_updates() -> "tuple[bool, str | None]":
     # Re-run pip only if requirements.txt changed
     new_reqs = downloaded.get("requirements.txt", b"")
     if new_reqs and new_reqs != old_reqs:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-r",
-             str(APP_DIR / "requirements.txt")],
-            capture_output=True, text=True, timeout=300,
-        )
-        if result.returncode != 0:
-            return False, f"Files updated but pip install failed:\n{result.stderr}"
+        ok, err = pip_install(["-r", str(APP_DIR / "requirements.txt")], timeout=900)
+        if not ok:
+            return False, f"Files updated but pip install failed:\n{err}"
 
     return True, None
 
