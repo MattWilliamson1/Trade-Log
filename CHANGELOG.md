@@ -6,6 +6,11 @@ bullet: CI refuses the push otherwise, and the in-app update prompt shows
 these bullets to anyone updating. Entries before 2026-09-24 were rebuilt
 from the commit history.
 
+## 2026-12-21.1
+- The thinkorswim CSV import now also reads the Transaction History export (Equities & Options), with each trade's fees added to its notes
+- That export doesn't say whether a fill opened or closed a position, so Trade Log works it out from what your log held when the file starts. For a sale with nothing before it to close, you choose whether such sales closed positions bought earlier or opened shorts; every line it had to guess is marked for you to check
+- Options that expired with no closing fill in the file are flagged so you can close them, and stock received from an option assignment is brought in at its assignment price
+
 ## 2026-12-21
 - New thinkorswim import on Data → File Import (also works for paperMoney). Upload your Account Statement CSV (Monitor → Account Statement → Export to File) to bring in your trades with their real fill prices, spreads included, with buys and sells paired into trades by open/close
 - Screenshot import (beta): drop in a thinkorswim screenshot and Trade Log works out whether it shows an order list, your Positions panel, or both. Filled orders become trades; working and canceled orders are read but left out; each position becomes an open trade at its average cost, on an entry date you pick

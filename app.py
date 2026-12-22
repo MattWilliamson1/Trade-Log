@@ -5119,6 +5119,32 @@ def _tos_instrument(r: dict) -> tuple:
     return str(r.get("Symbol") or "").strip().upper(), itype, exp, strike
 
 
+def _tos_holdings_at(day) -> dict:
+    """What the log held at the start of `day`: {tos_import key: signed qty}.
+
+    Feeds the Transaction History import, whose fills don't say open or close:
+    a trade opened before `day` and not closed until `day` or later was held.
+    """
+    d = pd.to_datetime(day).date().isoformat()
+    out: dict = {}
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT ticker, LOWER(COALESCE(instrument_type,'stock')) AS itype, option_type, "
+            "expiration, strike, quantity, LOWER(COALESCE(side,'long')) AS side FROM trades "
+            "WHERE entry_date < ? AND (exit_date IS NULL OR exit_date = '' OR exit_date >= ?)",
+            (d, d)).fetchall()
+    for r in rows:
+        if r["itype"] == "option":
+            kind = "Put" if str(r["option_type"] or "").lower().startswith("p") else "Call"
+            key = _tos._inst_key(r["ticker"], kind, str(r["expiration"] or "")[:10] or None,
+                                 r["strike"])
+        else:
+            key = _tos._inst_key(r["ticker"], "Stock", None, None)
+        q = abs(float(r["quantity"] or 0)) * (-1 if r["side"] == "short" else 1)
+        out[key] = out.get(key, 0.0) + q
+    return out
+
+
 def _tos_check_log(rows: list) -> str:
     """Duplicate check: compare each review row with the log; fill "In your log".
 
@@ -5337,8 +5363,9 @@ def _tos_import_ui():
             "In thinkorswim open **Monitor → Account Statement**, set the dates, then use "
             "the menu at the top right of the statement → **Export to File** (CSV). Works "
             "for paperMoney too. This gives each trade's **actual fill price**, spreads "
-            "included.")
-        up = st.file_uploader("Account Statement CSV", type=["csv"], key="tos_csv_up")
+            "included. A **Transaction History** CSV works too; it doesn't say whether each "
+            "fill opened or closed a position, so that's worked out from your log.")
+        up = st.file_uploader("Account Statement or Transaction History CSV", type=["csv"], key="tos_csv_up")
     else:
         st.markdown(
             "Drop in a screenshot and Trade Log works out what it shows: an order list "
@@ -5372,14 +5399,26 @@ def _tos_import_ui():
         return
 
     raw = up.getvalue()
-    sig = f"{'img' if is_shot else 'csv'}:{up.name}:{len(raw)}"
+    unknown_sell = "close"
+    if not is_shot and _tos.is_transaction_history(raw):
+        _us = st.radio(
+            "A sell of something not bought earlier in this file most likely…",
+            ["closed a position I bought before this file", "opened a short (or wrote an option)"],
+            key="tos_unknown_sell", horizontal=True,
+            help="Transaction History doesn't say whether each fill opened or closed a "
+                 "position. Trade Log works it out from your log and the file, but a sell "
+                 "with nothing before it to close could be either. Each such line is "
+                 "marked 'guess' in Check, and you can change any of them in the table.")
+        unknown_sell = "open" if _us.startswith("opened") else "close"
+    sig = f"{'img' if is_shot else 'csv'}:{up.name}:{len(raw)}:{unknown_sell}"
     if st.session_state.get("_tos_sig") != sig:
         try:
             if is_shot:
                 with st.spinner("Reading the screenshot…"):
                     rows, msgs, meta = _tos.read_screenshot(raw)
             else:
-                rows, msgs, meta = _tos.parse_statement_csv(raw)
+                rows, msgs, meta = _tos.parse_statement_csv(
+                    raw, holdings_at=_tos_holdings_at, unknown_sell=unknown_sell)
         except Exception as e:
             st.error(f"Could not read this file: {e}")
             applog("ERROR", "Import", f"thinkorswim import could not read {up.name}", str(e))
@@ -5404,7 +5443,9 @@ def _tos_import_ui():
                    "by OCR, so a misread digit is possible.")
         label = "thinkorswim screenshot"
     else:
-        label = "thinkorswim Account Statement"
+        label = f"thinkorswim {meta.get('section') or 'Account Statement'}"
+        if label.endswith(("Trade History", "Order History")):
+            label = "thinkorswim Account Statement"
         if meta.get("section"):
             st.caption(f"Read from the statement's **{meta['section']}**.")
     _tos_review_and_import(rows, msgs, label, "tos_review",

@@ -810,12 +810,228 @@ def _header_map(cells: list[str]) -> dict:
     return out
 
 
+def is_transaction_history(raw: bytes) -> bool:
+    return _is_transaction_history(raw[:5000].decode("utf-8-sig", errors="replace"))
+
+
 def is_tos_statement(raw: bytes) -> bool:
     """True for a thinkorswim Account Statement export."""
     head = raw[:20000].decode("utf-8-sig", errors="replace")
     return ("Account Trade History" in head or "Account Order History" in head
             or ("Account Statement for" in head and "Pos Effect" in head)
-            or ("Exec Time" in head and "Pos Effect" in head))
+            or ("Exec Time" in head and "Pos Effect" in head)
+            or _is_transaction_history(head))
+
+
+def _is_transaction_history(text: str) -> bool:
+    """thinkorswim's Transaction History export (web / new Schwab layout)."""
+    first = next((ln for ln in text.splitlines() if ln.strip()), "")
+    h = _norm(first)
+    return "executiontime" in h and "description" in h and "amount" in h
+
+
+# "BOT +5 KLIC 100 18 DEC 26 60 PUT @4.00", "SOLD -1,190 BORR @3.91",
+# "SOLD -1 ADP 100 (Weeklys) 27 NOV 26 307.5 PUT @9.00"
+_TXN_RE = re.compile(
+    r"^\s*(BOT|SOLD)\s+([+-]?[\d,]*\.?\d+)\s+(/?[A-Z][A-Z0-9./]*)\s+"
+    r"(?:(\d+)\s+(?:\([^)]*\)\s+)*(\d{1,2}\s+[A-Z]{3}\s+\d{2,4})\s+(\d*\.?\d+)\s+(CALL|PUT)\s+)?"
+    r"@\s*(-?\d*\.?\d+)", re.I)
+_ASSIGN_RE = re.compile(
+    r"^\s*(BOUGHT|SOLD)\s+([\d,]*\.?\d+)\s+(/?[A-Z][A-Z0-9./]*)\s+DUE TO\s+(ASSIGNMENT|EXERCISE)", re.I)
+
+
+def _inst_key(sym, itype, exp, strike) -> tuple:
+    """The identity holdings are keyed by: (symbol, 'Stock'|'Call'|'Put', ISO exp, strike)."""
+    if itype in ("Call", "Put"):
+        return (str(sym).upper(), itype, exp.isoformat() if hasattr(exp, "isoformat") else exp,
+                round(float(strike), 4) if strike is not None else None)
+    return (str(sym).upper(), itype, None, None)
+
+
+def parse_transaction_history(text: str, today: _dt.date | None = None,
+                              holdings_at=None, unknown_sell: str = "close"
+                              ) -> tuple[list[dict], list[str], dict]:
+    """Transaction History CSV → (review rows, messages, meta).
+
+    This export lists fills with fees and cash, but never says whether a fill
+    opened or closed a position. That is worked out by replaying the fills in
+    time order from what was held when the file starts: `holdings_at(date)`
+    returns {instrument key: signed quantity} from the log (long +, short −).
+    A sell against a long closes it. A sell with nothing (left) to close is
+    the one real ambiguity: `unknown_sell` "close" reads it as closing a position
+    bought before the file (the importer then looks for it in the log), "open" as
+    opening a short. Either way the line is flagged for the student to confirm.
+    """
+    today = today or _dt.date.today()
+    rows_in = list(csv.reader(io.StringIO(text)))
+    head_i = next(i for i, r in enumerate(rows_in) if any(c.strip() for c in r))
+    hdr = [_norm(c) for c in rows_in[head_i]]
+
+    def col(*names):
+        for n in names:
+            if n in hdr:
+                return hdr.index(n)
+        return None
+    c_time, c_type, c_desc = col("executiontime", "datetime", "date"), col("type"), col("description")
+    c_misc, c_comm, c_amt = col("miscfees"), col("commissionsfees", "commissions"), col("amount")
+
+    def cell(r, i):
+        return r[i].strip() if i is not None and i < len(r) else ""
+
+    fills, unread, auto_exp, assigned = [], [], 0, 0
+    for n, r in enumerate(rows_in[head_i + 1:], start=head_i + 2):
+        if not any(x.strip() for x in r):
+            continue
+        typ = cell(r, c_type).upper()
+        desc = cell(r, c_desc)
+        if typ in ("BAL", ""):
+            continue
+        when = cell(r, c_time)
+        try:
+            ts = __import__("pandas").Timestamp(when)
+            if ts.tzinfo is not None:
+                ts = ts.tz_convert("America/New_York")   # the trading day, not UTC's
+            date, tm = ts.date(), ts.strftime("%H:%M:%S")
+        except Exception:
+            date, tm = None, None
+        fees = abs(_num(cell(r, c_misc)) or 0) + abs(_num(cell(r, c_comm)) or 0)
+        amount = _num(cell(r, c_amt))
+        m = _TXN_RE.match(desc)
+        if m:
+            side = "BUY" if m.group(1).upper() == "BOT" else "SELL"
+            qty = abs(_num(m.group(2)) or 0)
+            sym = m.group(3).upper()
+            if m.group(7):
+                itype = "Call" if m.group(7).upper() == "CALL" else "Put"
+                mult = float(m.group(4) or 100)
+                exp = parse_expiration(m.group(5), date)
+                strike = float(m.group(6))
+            else:
+                itype = "Future" if sym.startswith("/") else "Stock"
+                mult, exp, strike = 1.0, None, None
+            price = abs(_num(m.group(8)) or 0)
+            check = []
+            # The cash column is an independent check on what was read.
+            if amount is not None and qty and price:
+                gross = qty * price * mult
+                if abs(abs(amount) - gross) > max(0.02 * gross, 1.0):
+                    check.append(f"amount {abs(amount):,.2f} doesn't match qty × price "
+                                 f"({gross:,.2f}), so check it")
+            fills.append({"date": date, "time": tm, "side": side, "qty": qty, "symbol": sym,
+                          "type": itype, "expiration": exp, "strike": strike, "price": price,
+                          "fees": fees, "check": check, "row": n})
+            continue
+        a = _ASSIGN_RE.match(desc)
+        if a:
+            qty = abs(_num(a.group(2)) or 0)
+            price = abs(amount) / qty if amount and qty else None
+            fills.append({"date": date, "time": tm,
+                          "side": "BUY" if a.group(1).upper() == "BOUGHT" else "SELL",
+                          "qty": qty, "symbol": a.group(3).upper(), "type": "Stock",
+                          "expiration": None, "strike": None, "price": price, "fees": fees,
+                          "check": [f"from an option {a.group(4).lower()}: close the option "
+                                    "itself in your log by hand"], "row": n})
+            assigned += 1
+            continue
+        if "EXPIRATION" in desc.upper():
+            auto_exp += 1
+            continue
+        if typ in ("TRD", "EXP"):
+            unread.append(n)
+
+    fills.sort(key=lambda f: (f["date"] or _dt.date.min, f["time"] or "", f["row"]))
+    start = next((f["date"] for f in fills if f["date"]), None)
+    held = dict(holdings_at(start) if (holdings_at and start) else {})
+
+    legs = []
+    for f in fills:
+        key = _inst_key(f["symbol"], f["type"], f["expiration"], f["strike"])
+        pos = held.get(key, 0.0)
+        sign = 1 if f["side"] == "BUY" else -1
+        q = f["qty"]
+        # Closing part: a buy against a short, or a sell against a long.
+        closing = min(q, abs(pos)) if pos * sign < 0 else 0.0
+        rest = q - closing
+        # A sell beyond what's long (with no short already open) is the guess;
+        # selling more of an open short is plainly adding to it.
+        guessed = f["side"] == "SELL" and rest > 1e-9 and pos > -1e-9
+        parts = []
+        if closing > 1e-9:
+            parts.append(("TO CLOSE", closing, False))
+        if rest > 1e-9:
+            as_close = guessed and unknown_sell == "close"
+            parts.append(("TO CLOSE" if as_close else "TO OPEN", rest, guessed))
+        if guessed and unknown_sell == "close":
+            held[key] = 0.0                  # it closed something held before the file
+        else:
+            held[key] = pos + sign * q
+        for k, (eff, pq, was_guess) in enumerate(parts):
+            check = list(f["check"])
+            if was_guess and eff == "TO CLOSE":
+                check.append("guess: nothing to close in your log or earlier in this file, "
+                             "so read as closing a position bought before it; if this "
+                             "opened a short, change it to TO OPEN")
+            elif was_guess:
+                check.append("guess: nothing held in your log or earlier in this file, so "
+                             "read as opening a short; if it closed something bought before "
+                             "this file, change it to TO CLOSE")
+            if len(parts) > 1:
+                check.append(f"split: {closing:g} of this fill closed what was held; "
+                             f"{rest:g} is the part above" if was_guess else
+                             f"split: {closing:g} closed what was held, {rest:g} more follows")
+            legs.append({
+                "Import": f["type"] != "Future" and f["price"] is not None,
+                "Date": f["date"], "Time": f["time"] or "", "Side": f["side"],
+                "Open/Close": eff, "Qty": pq, "Symbol": f["symbol"], "Type": f["type"],
+                "Expiration": f["expiration"], "Strike": f["strike"], "Price": f["price"],
+                "Status": "FILLED",
+                "Check": "; ".join(check + (["futures aren't supported by this import"]
+                                            if f["type"] == "Future" else [])),
+                "In your log": "", "_group": None,
+                "_fees": round(f["fees"] * pq / f["qty"], 4) if f["qty"] else 0.0,
+            })
+
+    # Options still held after the last fill but already past expiry: the file
+    # shows no closing fill (expirations come only as a bare "Automatic
+    # Expiration" line), so say so on the line that opened them.
+    file_end = max((f["date"] for f in fills if f["date"]), default=None)
+    expired = 0
+    for key, q in held.items():
+        if abs(q) < 1e-9 or key[1] not in ("Call", "Put") or not key[2] or not file_end:
+            continue
+        if key[2] < min(file_end, today).isoformat():
+            expired += 1
+            for lg in legs:
+                if (lg["Open/Close"] == "TO OPEN"
+                        and _inst_key(lg["Symbol"], lg["Type"], lg["Expiration"], lg["Strike"]) == key):
+                    lg["Check"] = "; ".join(filter(None, [
+                        lg["Check"], f"expired {key[2]} with no closing fill in this file: "
+                                     "close it in your log (exit 0 if it expired worthless)"]))
+
+    messages = []
+    if expired:
+        messages.append(f"{expired} option position(s) are past expiry with no closing fill in "
+                        "this file (marked in Check). They'll import as open; close each one "
+                        "in your log once imported.")
+    if unread:
+        messages.append(f"{len(unread)} trade line(s) couldn't be read and were left out "
+                        f"(file rows {', '.join(map(str, unread[:8]))}"
+                        f"{' …' if len(unread) > 8 else ''}). Add them by hand.")
+    if auto_exp:
+        messages.append(f"{auto_exp} \"Automatic Expiration\" line(s) don't say which option "
+                        "expired, so they weren't imported. Close expired options in your log "
+                        "by hand (exit price 0 for one that expired worthless).")
+    if assigned:
+        messages.append(f"{assigned} stock line(s) came from an option assignment or exercise. "
+                        "They're included; close the option that was assigned by hand.")
+    if holdings_at is None:
+        messages.append("Open/close was worked out from this file alone.")
+    else:
+        messages.append("This export doesn't say whether each fill opened or closed a "
+                        "position, so it was worked out from what your log held on "
+                        f"{start.isoformat() if start else 'the first day'} plus the fills "
+                        "before it. Lines marked in Check are the guesses worth a look.")
+    return legs, messages, {"section": "Transaction History", "prices_are": "fill"}
 
 
 def _statement_sections(text: str) -> dict:
@@ -850,7 +1066,9 @@ def _statement_sections(text: str) -> dict:
     return sections
 
 
-def parse_statement_csv(raw: bytes, today: _dt.date | None = None) -> tuple[list[dict], list[str], dict]:
+def parse_statement_csv(raw: bytes, today: _dt.date | None = None,
+                        holdings_at=None, unknown_sell: str = "close"
+                        ) -> tuple[list[dict], list[str], dict]:
     """thinkorswim Account Statement CSV → (review rows, messages, meta).
 
     Uses the Account Trade History table: real fills, with each leg's own price.
@@ -859,6 +1077,8 @@ def parse_statement_csv(raw: bytes, today: _dt.date | None = None) -> tuple[list
     """
     today = today or _dt.date.today()
     text = raw.decode("utf-8-sig", errors="replace")
+    if _is_transaction_history(text):
+        return parse_transaction_history(text, today, holdings_at, unknown_sell)
     sections = _statement_sections(text)
     pick = None
     for name in sections:
@@ -1020,19 +1240,23 @@ def rows_to_trades(rows: list[dict], source_label: str = "thinkorswim",
             "opt": r.get("Type", "").lower() if itype == "option" else None,
             "qty": abs(float(r["Qty"])), "price": float(r["Price"]),
             "buy": side == "BUY", "open": is_open, "group": r.get("_group"),
+            "fee": 0.0 if _isblank(r.get("_fees")) else float(r.get("_fees") or 0),
         })
     fills.sort(key=lambda f: (f["date"], f["time"], f["n"]))
 
     def key(f):
         return (f["ticker"], f["itype"], f["exp"], f["strike"], f["opt"])
 
-    def base(f, side):
+    def base(f, side, fee=0.0):
         mult = 100.0 if f["itype"] == "option" else 1.0
+        note = f"Imported from {source_label}"
+        if fee > 0.005:
+            note += f" · Fees: ${fee:.2f}"
         return {
             "ticker": f["ticker"], "instrument_type": f["itype"],
             "expiration": f["exp"], "strike": f["strike"], "option_type": f["opt"],
             "multiplier": mult, "side": side, "exchange": "",
-            "notes": f"Imported from {source_label}",
+            "notes": note,
             "stop_enabled": False, "opening_stop": None, "current_stop": None,
             "tag_ids": [], "leg_group": None, "leg_label": None,
         }
@@ -1050,10 +1274,11 @@ def rows_to_trades(rows: list[dict], source_label: str = "thinkorswim",
                 q = last["qty"] + f["qty"]
                 last["price"] = (last["price"] * last["qty"] + f["price"] * f["qty"]) / q
                 last["qty"] = last["orig"] = q
+                last["fee"] += f["fee"]
             else:
                 book.append({"f": f, "date": f["date"], "side": side, "qty": f["qty"],
                              "orig": f["qty"], "price": f["price"], "exits": [],
-                             "group": f["group"]})
+                             "group": f["group"], "fee": f["fee"]})
             continue
         # A close: buying closes shorts, selling closes longs.
         want = "short" if f["buy"] else "long"
@@ -1064,11 +1289,11 @@ def rows_to_trades(rows: list[dict], source_label: str = "thinkorswim",
             if lot["side"] != want or lot["qty"] <= 1e-9:
                 continue
             take = min(lot["qty"], remaining)
-            lot["exits"].append((take, f["price"], f["date"]))
+            lot["exits"].append((take, f["price"], f["date"], f["fee"] * take / f["qty"]))
             lot["qty"] -= take
             remaining -= take
         if remaining > 1e-9:
-            td = base(f, want)
+            td = base(f, want, f["fee"] * remaining / f["qty"])
             td.update({"entry_date": None, "entry_price": None, "quantity": remaining,
                        "exit_date": f["date"], "exit_price": round(f["price"], 6),
                        "close_only": True})
@@ -1076,16 +1301,17 @@ def rows_to_trades(rows: list[dict], source_label: str = "thinkorswim",
 
     for book in lots.values():
         for lot in book:
-            closed = sum(q for q, _, _ in lot["exits"])
+            closed = sum(e[0] for e in lot["exits"])
             if closed > 1e-9:
-                px = sum(q * p for q, p, _ in lot["exits"]) / closed
-                td = base(lot["f"], lot["side"])
+                px = sum(e[0] * e[1] for e in lot["exits"]) / closed
+                fee = lot["fee"] * closed / lot["orig"] + sum(e[3] for e in lot["exits"])
+                td = base(lot["f"], lot["side"], fee)
                 td.update({"entry_date": lot["date"], "entry_price": round(lot["price"], 6),
-                           "quantity": closed, "exit_date": max(d for _, _, d in lot["exits"]),
+                           "quantity": closed, "exit_date": max(e[2] for e in lot["exits"]),
                            "exit_price": round(px, 6), "_group": lot["group"]})
                 trades.append(td)
             if lot["qty"] > 1e-9:
-                td = base(lot["f"], lot["side"])
+                td = base(lot["f"], lot["side"], lot["fee"] * lot["qty"] / lot["orig"])
                 td.update({"entry_date": lot["date"], "entry_price": round(lot["price"], 6),
                            "quantity": lot["qty"], "exit_date": None, "exit_price": None,
                            "_group": lot["group"]})
