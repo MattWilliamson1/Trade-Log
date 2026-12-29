@@ -5555,8 +5555,10 @@ def _compute_review_rows(df: "pd.DataFrame", live_data: dict, acct_bal: float) -
                           else str(r.get("exit_date"))),
             "exit_price": xp,
             "days_held": _exp_days_held(r.get("entry_date"), r.get("exit_date")),
-            "tags": str(r.get("tags") or ""),
-            "notes": str(r.get("notes") or ""),
+            "tags": ("" if r.get("tags") is None or (isinstance(r.get("tags"), float)
+                                                    and pd.isna(r.get("tags"))) else str(r.get("tags"))),
+            "notes": ("" if r.get("notes") is None or (isinstance(r.get("notes"), float)
+                                                      and pd.isna(r.get("notes"))) else str(r.get("notes"))),
         })
     return out
 
@@ -5848,6 +5850,80 @@ def _review_trade_chart(t, width: float, height: float):
     return d
 
 
+_REVIEW_IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+
+def _review_image(path, max_w: float, max_h: float):
+    """A reportlab Image of an attached picture, scaled to fit max_w x max_h.
+
+    Returns None for a file that is missing, not a picture or can't be read,
+    so one bad attachment never sinks the whole report."""
+    from reportlab.platypus import Image as _RLImage
+    try:
+        p = Path(path)
+        if p.suffix.lower() not in _REVIEW_IMG_EXT or not p.is_file():
+            return None
+        from PIL import Image as _PILImage
+        with _PILImage.open(p) as im:
+            w, h = im.size
+            if p.suffix.lower() in (".gif", ".webp"):
+                # reportlab draws PNG/JPEG reliably; convert the rest in memory.
+                from io import BytesIO
+                buf = BytesIO()
+                im.convert("RGB").save(buf, format="PNG")
+                buf.seek(0)
+                src = buf
+            else:
+                src = str(p)
+        if not w or not h:
+            return None
+        scale = min(max_w / w, max_h / h, 1.0)   # shrink to fit, never enlarge
+        return _RLImage(src, width=w * scale, height=h * scale)
+    except Exception:
+        return None
+
+
+def _review_unshown(att: dict) -> str:
+    """Why an attachment is listed by name instead of drawn."""
+    try:
+        if not Path(att.get("filepath") or "").is_file():
+            return "(file not found on this computer)"
+    except Exception:
+        return "(file not found on this computer)"
+    if Path(att["filepath"]).suffix.lower() not in _REVIEW_IMG_EXT:
+        return "(not a picture; open it in the app)"
+    return "(picture could not be read)"
+
+
+def _review_plan_lines(plan: dict) -> list[tuple[str, str]]:
+    """Label/value pairs for a linked trade plan, blanks left out."""
+    def _px(v):
+        return fmt_price(v) if v not in (None, "") and not (isinstance(v, float) and pd.isna(v)) else None
+    rr = plan.get("rr_ratio")
+    lines = [
+        ("Saved", str(plan.get("saved_at") or "")[:16]),
+        ("Sentiment", plan.get("sentiment")),
+        ("Trade type", plan.get("trade_type")),
+        ("Instrument", plan.get("instrument")),
+        ("Hold time", plan.get("hold_time")),
+        ("Planned entry", _px(plan.get("entry_price"))),
+        ("Profit target", _px(plan.get("profit_target"))),
+        ("Stop loss", _px(plan.get("stop_loss"))),
+        ("R:R", f"{rr:.2f}:1" if isinstance(rr, (int, float)) and not pd.isna(rr) else None),
+        ("Trigger / rationale", plan.get("rationale")),
+        ("Fundamentals", plan.get("fundamentals")),
+        ("Technicals", plan.get("technicals")),
+        ("Entry signal", plan.get("entry_signal")),
+        ("Confirmations", "  ·  ".join(c for c in (plan.get("confirm1"), plan.get("confirm2")) if c)),
+        ("Notes", plan.get("notes")),
+    ]
+    if (plan.get("instrument") or "").lower() == "option":
+        lines[4:4] = [("Expiration", plan.get("expiration")),
+                      ("Strike", _px(plan.get("strike"))),
+                      ("Delta target", plan.get("delta_target"))]
+    return [(k, str(v)) for k, v in lines if v not in (None, "") and str(v).strip()]
+
+
 def build_review_pdf(start_date, end_date, net_commission: bool, acct_bal: float) -> bytes:
     """Build the 'Export for Review' PDF (trade log + full stats) and return its bytes."""
     from io import BytesIO
@@ -5973,6 +6049,11 @@ def build_review_pdf(start_date, end_date, net_commission: bool, acct_bal: float
     # trade so reports stay comparable. Charts are the slow part of the report
     # (one price download per ticker, cached for an hour), so a failure to draw
     # any single one is noted in place rather than losing the whole export.
+    _trade_src = ({r["id"]: r for r in df.to_dict("records")} if not df.empty else {})
+    try:
+        _plans_all = load_trading_plans()
+    except Exception:
+        _plans_all = []
     if rows:
         story.append(PageBreak())
         story.append(Paragraph("Trade Charts", h2))
@@ -6005,6 +6086,53 @@ def build_review_pdf(start_date, end_date, net_commission: bool, acct_bal: float
             block.append(drawing if drawing is not None
                          else Paragraph(f"{_xesc(t['ticker'])} — {_why}.", sub))
             story.append(KeepTogether(block))
+
+            # What the trader attached to this trade: chart notes, chart
+            # screenshots, and the trade plan it was linked to (with the plan's
+            # own pictures). Anything missing is simply left out.
+            _src = _trade_src.get(t.get("id"), {})
+            _cn = _src.get("chart_notes")
+            _cn = "" if _cn is None or (isinstance(_cn, float) and pd.isna(_cn)) else str(_cn).strip()
+            if _cn:
+                story.append(Paragraph("<b>Chart notes:</b> " + _xesc(_cn).replace("\n", "<br/>"), sub))
+            try:
+                _t_atts = load_attachments(int(t["id"])) if t.get("id") is not None else []
+            except Exception:
+                _t_atts = []
+            for _a in _t_atts:
+                _img = _review_image(_a["filepath"], 9.4 * inch, 5.2 * inch)
+                if _img is not None:
+                    story.append(KeepTogether([
+                        Paragraph(f"Attached chart: {_xesc(_a['filename'])}", small), _img]))
+                    story.append(Spacer(1, 4))
+                else:
+                    story.append(Paragraph(f"Attachment {_review_unshown(_a)}: {_xesc(_a['filename'])}", small))
+
+            _plan = _plan_by_id(_plans_all, _src.get("plan_id"))
+            if _plan:
+                _pl = Table([[_para(k, small), _para(v, small)] for k, v in _review_plan_lines(_plan)],
+                            colWidths=[1.5 * inch, 7.9 * inch], hAlign="LEFT")
+                _pl.setStyle(TableStyle([
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+                    ("LINEBELOW", (0, 0), (-1, -1), 0.25, colors.HexColor("#e2e6ee")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+                ]))
+                story.append(KeepTogether([
+                    Paragraph(f"Linked trade plan — {_xesc(_plan.get('ticker') or t['ticker'])}", h3), _pl]))
+                try:
+                    _p_atts = load_plan_attachments(int(_plan["id"]))
+                except Exception:
+                    _p_atts = []
+                for _a in _p_atts:
+                    _img = _review_image(_a["filepath"], 9.4 * inch, 5.2 * inch)
+                    if _img is not None:
+                        story.append(KeepTogether([
+                            Paragraph(f"Plan attachment: {_xesc(_a['filename'])}", small), _img]))
+                        story.append(Spacer(1, 4))
+                    else:
+                        story.append(Paragraph(f"Plan attachment {_review_unshown(_a)}: {_xesc(_a['filename'])}", small))
             story.append(Spacer(1, 12))
 
 
@@ -6166,7 +6294,9 @@ def _close_export_dialog():
 def _export_dialog(acct_bal: float):
     st.markdown(
         "Generate a PDF you can save or print — your **trade log** plus the **full "
-        "statistics** (open and closed, with account-level totals) for a date range."
+        "statistics** (open and closed, with account-level totals) for a date range. "
+        "Each trade's chart comes with its chart notes, any chart screenshots attached "
+        "to it, and the trade plan linked to it."
     )
     _today = pd.Timestamp.today().date()
     st.session_state.setdefault("_exp_from", (pd.Timestamp.today() - pd.Timedelta(days=90)).date())
@@ -7191,11 +7321,20 @@ def _trigger_supervised_restart():
 
 def _open_log(slug: str, name: str):
     """Switch to another log and start the page over on it."""
+    # The Journal's column layout comes along to a log that hasn't got one
+    # of its own yet, so switching doesn't throw the user back to the defaults.
+    _carry_cols = get_setting("col_order")
     try:
         _db.switch_log(slug)
     except Exception as _e:
         st.error(f"Couldn't open {name}: {_e}")
         return
+    if _carry_cols:
+        try:
+            if not get_setting("col_order"):
+                set_setting("col_order", _carry_cols)
+        except Exception:
+            pass
     # Every cached frame and most of session state hold the old log's rows,
     # picks and filters. Wipe the lot; the page rebuilds from the new log.
     st.cache_data.clear()
@@ -9046,6 +9185,19 @@ if page == P_JOURNAL:
                      [c for c in _cur_vis_list if c not in _col_order]
         st.session_state["col_order"] = _col_order
 
+        # Every change is saved straight away. visible_cols is widget state, and
+        # Streamlit drops it whenever the Journal isn't drawn (another page, a log
+        # switch), after which it is re-seeded from this setting — so a layout
+        # that lived only in session state snapped back to the old default.
+        if "_col_order_saved" not in st.session_state:
+            st.session_state["_col_order_saved"] = (
+                get_setting("col_order") or _json.dumps(list(DEFAULT_COLS)))
+        _co_json = _json.dumps(_col_order)
+        if _co_json != st.session_state.get("_col_order_saved"):
+            if _col_order:   # never save an empty table as the startup view
+                set_setting("col_order", _co_json)
+            st.session_state["_col_order_saved"] = _co_json
+
         # ── Column order (bottom of the Columns popover) ─────────────────────────
         if len(_col_order) >= 1:
             with _cols_pop:
@@ -9068,12 +9220,7 @@ if page == P_JOURNAL:
                         # instantiated above; apply it at the top of the next run.
                         st.session_state["_col_remove_pending"] = _cn
                         st.rerun()
-                st.divider()
-                if st.button("📌  Set current view as my default", key="set_cols_default",
-                             width='stretch',
-                             help="Use these columns & order as the startup view every session"):
-                    set_setting("col_order", _json.dumps(_col_order))
-                    st.toast("Saved as your default startup view.", icon="📌")
+                st.caption("Your columns and their order are saved as you change them.")
 
         vis = _col_order
 
@@ -12152,35 +12299,44 @@ if page == P_PLAN and _sub in (S_CALC, S_ALLOC):
         # ── Portfolio Allocation Plan ─────────────────────────────────────────────
         st.subheader("🗂️  Portfolio Allocation Plan")
         st.markdown(
-            "> **Important:** The *Total Loss Limit* below is **not** your client's entire net worth — "
-        "it is only the portion they have consciously set aside for active trading or investing. "
-        "The rest of their wealth (super, property, long-term index funds, emergency reserves) "
-        "is completely separate and should never be touched regardless of trading outcomes."
+            "> **Important:** The *Total Loss Limit* is not your trading capital and not your "
+            "net worth. It is the most you are prepared to **lose** from active trading. Your "
+            "account will usually hold more than this, because positions need capital to open. "
+            "The rest of your wealth (super, property, long-term index funds, emergency reserves) "
+            "stays separate and is never touched, whatever happens in trading."
         )
         st.caption(
             "This framework answers one question: *if active trading doesn't work out for me, "
-        "how do I make sure I don't blow up my financial life in the process?*  "
-        "It does that by chopping your trading budget into equal **Resets** — think of them "
-        "as re-buys in a poker tournament. You play one Reset at a time. If you lose it all, "
-        "you stop, reflect, and decide whether to start the next Reset. You never dip into "
-        "the next Reset while the current one is running. Within each Reset, you divide your "
-        "budget across enough trades to get a statistically meaningful sample — so your results "
-        "actually tell you something real about your edge, rather than just luck."
+            "how do I make sure I don't blow up my financial life in the process?*  "
+            "It splits your Total Loss Limit into equal **Resets**. Each Reset is a limit on how "
+            "much you can lose, not a separate pot of money: your whole account stays available "
+            "for taking positions, and a Reset only limits how much of it you can lose before you "
+            "stop. Play one Reset at a time. If your account falls by a full Reset from where that "
+            "Reset started, stop, reflect, and decide whether to start the next one. Within each "
+            "Reset, keep the risk on each trade small enough to complete a statistically "
+            "meaningful number of trades, so your results show your real edge rather than luck."
         )
 
         st.markdown("---")
-        # Load the saved plan once per session; after that the widgets own the
-        # values until Save writes them back.
-        if not st.session_state.get("_pa_loaded"):
-            st.session_state["_pa_loaded"] = True
-            try:
-                _pa_saved_tl = float(settings.get("alloc_total_loss", 0) or 0)
-                if _pa_saved_tl > 0:
-                    st.session_state["pa_total_loss"]  = _pa_saved_tl
-                    st.session_state["pa_resets"]      = int(float(settings.get("alloc_resets", 5) or 5))
-                    st.session_state["pa_conf_trades"] = int(float(settings.get("alloc_conf_trades", 20) or 20))
-            except (TypeError, ValueError):
-                pass
+        # Streamlit drops widget state whenever this section isn't drawn (another
+        # page or section), so the inputs are re-seeded each time they're missing:
+        # from the unsaved edits kept in _pa_draft, else from the saved plan.
+        _PA_KEYS = ("pa_total_loss", "pa_resets", "pa_conf_trades")
+        if "pa_total_loss" not in st.session_state:
+            _pa_draft = st.session_state.get("_pa_draft")
+            if _pa_draft:
+                for _k in _PA_KEYS:
+                    if _k in _pa_draft:
+                        st.session_state[_k] = _pa_draft[_k]
+            else:
+                try:
+                    _pa_saved_tl = float(settings.get("alloc_total_loss", 0) or 0)
+                    if _pa_saved_tl > 0:
+                        st.session_state["pa_total_loss"]  = _pa_saved_tl
+                        st.session_state["pa_resets"]      = int(float(settings.get("alloc_resets", 5) or 5))
+                        st.session_state["pa_conf_trades"] = int(float(settings.get("alloc_conf_trades", 20) or 20))
+                except (TypeError, ValueError):
+                    pass
         # Pass value= only when session state doesn't already hold one, or
         # Streamlit warns about a widget set from both sides.
         def _pa_default(key, val):
@@ -12229,6 +12385,10 @@ if page == P_PLAN and _sub in (S_CALC, S_ALLOC):
             ),
         )
 
+        st.session_state["_pa_draft"] = {
+            "pa_total_loss": _pa_total_loss, "pa_resets": _pa_resets,
+            "pa_conf_trades": _pa_conf_trades}
+
         _pas1, _pas2 = st.columns(2)
         if _pas1.button("💾  Save Allocation Plan", width="stretch", type="primary",
                         disabled=not (_pa_total_loss and _pa_total_loss > 0),
@@ -12244,7 +12404,7 @@ if page == P_PLAN and _sub in (S_CALC, S_ALLOC):
             if _pas2.button("🗑️  Clear Saved Plan", width="stretch",
                             help="Forget the saved plan and stop checking new trades against it."):
                 set_setting("alloc_total_loss", "0")
-                for _k in ("pa_total_loss", "pa_resets", "pa_conf_trades"):
+                for _k in (*_PA_KEYS, "_pa_draft"):
                     st.session_state.pop(_k, None)
                 st.toast("Saved allocation plan cleared.", icon="🗑️")
                 st.rerun()
@@ -12265,9 +12425,9 @@ if page == P_PLAN and _sub in (S_CALC, S_ALLOC):
                 fmt_price(_per_reset),
                 help=(
                     f"Total Loss Limit ÷ {_pa_resets} Resets. "
-                "This is your entire budget for one trading attempt. "
-                "If your account drops by this amount from its Reset starting value, "
-                "stop all new trades immediately and take at least 2–4 weeks to review "
+                "This is how far your account may fall during one Reset. "
+                "Write down your account value when a Reset begins. If it drops by this amount, "
+                "stop opening new trades and take at least 2–4 weeks to review "
                 "before deciding whether to start the next Reset."
                 ),
             )
@@ -12285,7 +12445,7 @@ if page == P_PLAN and _sub in (S_CALC, S_ALLOC):
             _pr3.metric(
                 "Reset Budget as % of Total",
                 f"{100 / _pa_resets:.1f}%",
-                help="Each Reset represents this fraction of your total active-trading allocation.",
+                help="Each Reset is this share of your Total Loss Limit.",
             )
             _pr4.metric(
                 "Max Risk per Trade as % of Reset",
@@ -12303,12 +12463,12 @@ if page == P_PLAN and _sub in (S_CALC, S_ALLOC):
                 f"""
 | Step | What to do |
 |---|---|
-| **Before you start** | Fund your trading account with **{fmt_price(_per_reset)}** (Reset 1 of {_pa_resets}). Keep the remaining {fmt_price(_pa_total_loss - _per_reset)} untouched in a separate account or investment. |
+| **Before you start** | Fund your account with the capital your strategy needs to take positions. Write down the account value: that is the starting point for Reset 1 of {_pa_resets}. Reset 1 is over if the account falls **{fmt_price(_per_reset)}** below that value. |
 | **Each trade** | Risk no more than **{fmt_price(_per_trade_max)}** on a single position — this is your stop-loss dollar amount, not your position size. |
 | **After {_pa_conf_trades} trades** | Review your results. A positive expected value after {_pa_conf_trades}+ trades is genuine signal. Adjust your strategy if needed, then continue. |
-| **If you lose the full Reset ({fmt_price(_per_reset)})** | Stop. Do not fund the account further yet. Take at least 2–4 weeks to review every trade, identify what went wrong, and make a deliberate decision about whether to start Reset {2 if _pa_resets > 1 else 1}. |
-| **If you exhaust all {_pa_resets} Resets** | You have reached your Total Loss Limit of **{fmt_price(_pa_total_loss)}**. This was the agreed price of finding out whether active trading works for you. Your broader financial position is intact. Step away permanently from active trading — passive index investing is always available. |
-"""
+| **If you lose the full Reset ({fmt_price(_per_reset)})** | Stop opening new trades. Take at least 2–4 weeks to review every trade, find what went wrong, and decide deliberately whether to start Reset {2 if _pa_resets > 1 else 1}. If you go on, the account value at that point becomes the next Reset's starting point. No new money is needed: only your loss budget moves on to the next Reset. If you do add or withdraw capital, adjust the starting point by the same amount, so the limit keeps measuring losses and not deposits. |
+| **If you exhaust all {_pa_resets} Resets** | Your trading losses have reached your Total Loss Limit of **{fmt_price(_pa_total_loss)}**. That was the agreed price of finding out whether active trading works for you, and your broader financial position is intact. Step away from active trading for good; passive index investing is always available. |
+""".replace("$", "\\$")
             )
 
             st.info(
@@ -13410,6 +13570,15 @@ if _sub == S_PLAN:
             pass
         return None
 
+    def _tp_reset_widgets():
+        """Drop the editor's widget state so each widget redraws from its tp_* value.
+
+        A keyed widget ignores value=/index= once its key is in session state,
+        and the editor copies the widget back into tp_* on every run, so a
+        Load or Clear that only set tp_* was undone straight away."""
+        for _k in [k for k in st.session_state if k.startswith("tp_") and k.endswith("_widget")]:
+            del st.session_state[_k]
+
     # ════════════════════════════════════════════════════════════════════════
     # Section 1 — Ticker & Sentiment
     # ════════════════════════════════════════════════════════════════════════
@@ -13809,6 +13978,7 @@ if _sub == S_PLAN:
         for _k, _v in _tp_defaults.items():
             st.session_state[_k] = _v
         st.session_state["tp_pending_attachments"] = []
+        _tp_reset_widgets()
         st.rerun()
 
     # ── Saved plan log ────────────────────────────────────────────────────────
@@ -13888,16 +14058,16 @@ if _sub == S_PLAN:
                 # Load plan into editor / delete
                 _sp_btn1, _sp_btn2, _ = st.columns([2, 2, 6])
                 if _sp_btn1.button("📂  Load into Editor", key=f"tp_load_{_sp['id']}", width='stretch'):
-                    st.session_state["tp_ticker"]        = _sp.get("ticker", "")
-                    st.session_state["tp_sentiment"]     = _sp.get("sentiment", "Neutral")
-                    st.session_state["tp_rationale"]     = _sp.get("rationale", "")
-                    st.session_state["tp_fundamentals"]  = _sp.get("fundamentals", "")
-                    st.session_state["tp_technicals"]    = _sp.get("technicals", "")
-                    st.session_state["tp_trade_type"]    = _sp.get("trade_type", "Swing Trade")
-                    st.session_state["tp_hold_time"]     = _sp.get("hold_time", "")
-                    st.session_state["tp_entry_signal"]  = _sp.get("entry_signal", "")
-                    st.session_state["tp_confirm1"]      = _sp.get("confirm1", "")
-                    st.session_state["tp_confirm2"]      = _sp.get("confirm2", "")
+                    st.session_state["tp_ticker"]        = _sp.get("ticker") or ""
+                    st.session_state["tp_sentiment"]     = (_sp.get("sentiment") if _sp.get("sentiment") in ("Bullish", "Bearish", "Neutral") else "Neutral")
+                    st.session_state["tp_rationale"]     = _sp.get("rationale") or ""
+                    st.session_state["tp_fundamentals"]  = _sp.get("fundamentals") or ""
+                    st.session_state["tp_technicals"]    = _sp.get("technicals") or ""
+                    st.session_state["tp_trade_type"]    = _sp.get("trade_type") or "Swing Trade"
+                    st.session_state["tp_hold_time"]     = _sp.get("hold_time") or ""
+                    st.session_state["tp_entry_signal"]  = _sp.get("entry_signal") or ""
+                    st.session_state["tp_confirm1"]      = _sp.get("confirm1") or ""
+                    st.session_state["tp_confirm2"]      = _sp.get("confirm2") or ""
                     st.session_state["tp_entry_price"]   = _sp.get("entry_price")
                     st.session_state["tp_profit_target"] = _sp.get("profit_target")
                     st.session_state["tp_stop_loss"]     = _sp.get("stop_loss")
@@ -13907,6 +14077,7 @@ if _sub == S_PLAN:
                     st.session_state["tp_delta_target"]  = _sp.get("delta_target")
                     st.session_state["tp_notes"]         = _sp.get("notes", "") or ""
                     st.session_state["tp_pending_attachments"] = []
+                    _tp_reset_widgets()
                     st.rerun()
                 if _sp_btn2.button("🗑️  Delete Plan", key=f"tp_del_{_sp['id']}", width='stretch'):
                     delete_trading_plan(_sp["id"])

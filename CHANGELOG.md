@@ -6,6 +6,14 @@ bullet: CI refuses the push otherwise, and the in-app update prompt shows
 these bullets to anyone updating. Entries before 2026-09-24 were rebuilt
 from the commit history.
 
+## 2026-12-28
+- Export for Review now includes, under each trade's chart, its chart notes, any chart screenshots attached to the trade, and the trade plan it's linked to (with the plan's own pictures). Attachments that aren't pictures, or that aren't on this computer, are listed by name
+- Export for Review no longer shows "nan" in the Tags or Notes column for trades that have none
+- Plan → Trading Plan: "Load into Editor" now fills the editor with the saved plan, and "Clear Plan" now empties it. Before, both left the editor unchanged
+- Plan → Allocation Plan: your saved numbers, and any changes you haven't saved yet, are still there when you come back from another page
+- Plan → Allocation Plan: the wording now explains that a Reset is a limit on how much you can lose, not money set aside in a separate account. Your whole account stays available for trading; you track each Reset from the account value when it starts
+- Journal: your table columns and their order are saved as you change them (the "Set current view as my default" button is gone), and a newly opened log starts with your current layout
+
 ## 2026-12-21.1
 - The thinkorswim CSV import now also reads the Transaction History export (Equities & Options), with each trade's fees added to its notes
 - That export doesn't say whether a fill opened or closed a position, so Trade Log works it out from what your log held when the file starts. For a sale with nothing before it to close, you choose whether such sales closed positions bought earlier or opened shorts; every line it had to guess is marked for you to check
