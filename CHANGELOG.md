@@ -6,6 +6,12 @@ bullet: CI refuses the push otherwise, and the in-app update prompt shows
 these bullets to anyone updating. Entries before 2026-09-24 were rebuilt
 from the commit history.
 
+## 2026-12-29
+- Editing a trade's entry date, quantity or price now updates its tax lot too. Before, the Group by ticker table and the position's detail panel could show different sizes (for example 10 contracts in the table, 20 in the detail)
+- Trades already affected are repaired automatically the first time each log opens after this update. This also corrects a few older IB imports whose opening lot showed the closing fill
+- Position detail: options' Cost Basis and Total Basis now include the contract multiplier (10 contracts at $2.85 is $2,850, not $28.50)
+- Position detail: tax lot dates now use your date format from Settings
+
 ## 2026-12-28
 - Export for Review now includes, under each trade's chart, its chart notes, any chart screenshots attached to the trade, and the trade plan it's linked to (with the plan's own pictures). Attachments that aren't pictures, or that aren't on this computer, are listed by name
 - Export for Review no longer shows "nan" in the Tags or Notes column for trades that have none

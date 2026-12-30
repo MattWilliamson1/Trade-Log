@@ -2991,6 +2991,66 @@ def update_trade(trade_id, exit_date, exit_price, notes, current_stop, stop_enab
         conn.execute(f"UPDATE trades SET {', '.join(sets)} WHERE id=?", vals)
         conn.execute("DELETE FROM trade_tags WHERE trade_id=?", (trade_id,))
         _link_tags(conn, trade_id, tag_ids)
+        if entry_date is not None or quantity is not None or entry_price is not None:
+            _sync_opening_lot(conn, trade_id)
+
+
+def _sync_opening_lot(conn, trade_id: int) -> None:
+    """Make the trade's opening lot agree with its edited entry date, size and price.
+
+    The Position view sizes and prices a position from its lots, the detail
+    totals from the trade row, so an edit that changed only the trade left the
+    two disagreeing. The trade row is the user's latest word. While a trade is
+    open its quantity is opening + added lots - exits (closed: everything held),
+    and its entry price is the size-weighted average of the opening and added
+    lots, so the opening lot is solved from those. Left alone when the trade
+    has no single opening lot, or the answer would be zero or negative.
+    """
+    t = conn.execute("SELECT entry_date, quantity, entry_price, exit_date FROM trades WHERE id=?",
+                     (trade_id,)).fetchone()
+    if not t or t["quantity"] is None:
+        return
+    lots = conn.execute("SELECT id, date, quantity, price, lot_type FROM trade_lots WHERE trade_id=?",
+                        (trade_id,)).fetchall()
+    opens = [l for l in lots if l["lot_type"] == "open"]
+    if len(opens) != 1:
+        return
+    adds   = [l for l in lots if l["lot_type"] == "add"]
+    add_q  = sum(float(l["quantity"] or 0) for l in adds)
+    add_c  = sum(float(l["quantity"] or 0) * float(l["price"] or 0) for l in adds)
+    exit_q = sum(float(l["quantity"] or 0) for l in lots if l["lot_type"] == "exit")
+    q = float(t["quantity"])
+    open_q = q - add_q + (exit_q if not t["exit_date"] else 0.0)
+    if open_q <= 1e-9:
+        return
+    lot = opens[0]
+    new_date = t["entry_date"] or lot["date"]
+    new_px = float(lot["price"] or 0)
+    if t["entry_price"] is not None:
+        _px = (float(t["entry_price"]) * (open_q + add_q) - add_c) / open_q
+        if _px > 0:
+            new_px = _px
+    if (new_date != lot["date"] or abs(open_q - float(lot["quantity"] or 0)) > 1e-9
+            or abs(new_px - float(lot["price"] or 0)) > 1e-9):
+        conn.execute("UPDATE trade_lots SET date=?, quantity=?, price=? WHERE id=?",
+                     (new_date, open_q, new_px, lot["id"]))
+
+
+def repair_opening_lots() -> int:
+    """One pass over trades whose only lot is an opening lot that no longer
+    matches the trade (an edit before _sync_opening_lot existed). Returns the
+    number of lots corrected."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """SELECT t.id FROM trades t JOIN trade_lots l ON l.trade_id = t.id
+               WHERE l.lot_type = 'open'
+                 AND (SELECT COUNT(*) FROM trade_lots x WHERE x.trade_id = t.id) = 1
+                 AND (l.date IS NOT t.entry_date
+                      OR ABS(l.quantity - t.quantity) > 1e-9
+                      OR ABS(l.price - t.entry_price) > 1e-9)""").fetchall()
+        for r in rows:
+            _sync_opening_lot(conn, int(r["id"]))
+    return len(rows)
 
 
 def update_spread_group(trade_ids: list, leg_group: str | None, spread_type: str | None):
@@ -6487,6 +6547,14 @@ if not st.session_state.get("_db_ready"):
             _existing_trades = _c0.execute("SELECT COUNT(*) AS n FROM trades").fetchone()["n"]
         if _existing_trades > 0:
             set_setting("onboarding_done", "1")
+    # Once per log: realign opening lots that an earlier Edit left behind
+    # (Position view and its detail panel then disagreed on size and cost).
+    if get_setting("opening_lots_repaired", "0") != "1":
+        try:
+            repair_opening_lots()
+            set_setting("opening_lots_repaired", "1")
+        except Exception:
+            pass
     st.session_state["_db_ready"] = True
 
 # Initialise version counters used to bust @st.cache_data caches on mutations
@@ -10140,6 +10208,11 @@ if page == P_JOURNAL:
                         _dd_trades  = _pre_agg_filtered[_pre_agg_filtered["id"].isin(_sel_ids)]
                         _dd_signs   = _dd_trades["side"].map(lambda s: -1 if str(s).lower() == "short" else 1).fillna(1)
                         _trade_sign = dict(zip(_dd_trades["id"].astype(int), _dd_signs.values))
+                        # Contract multiplier (100 for a standard option), so cost
+                        # basis is dollars paid, not the quoted per-share premium.
+                        _dd_mult    = (pd.to_numeric(_dd_trades["multiplier"], errors="coerce")
+                                       .fillna(1.0).replace(0, 1.0))
+                        _trade_mult = dict(zip(_dd_trades["id"].astype(int), _dd_mult.values))
 
                         with _dd_col1:
                             st.markdown("**Tax Lots**")
@@ -10155,8 +10228,10 @@ if page == P_JOURNAL:
                                 # Apply sign: short legs show negative qty and cost basis
                                 _lot_sign = _lot_raw["Trade ID"].astype(int).map(lambda tid: _trade_sign.get(tid, 1))
                                 _lot_disp["Qty"]        = (_lot_raw["quantity"] * _lot_sign).apply(lambda v: int(v) if v == int(v) else v)
+                                _lot_mult = _lot_raw["Trade ID"].astype(int).map(lambda tid: _trade_mult.get(tid, 1.0))
+                                _lot_disp["Date"]       = _lot_raw["date"].apply(lambda v: fmt_date(v, date_fmt) if v else "—")
                                 _lot_disp["Price"]      = _lot_raw["price"].apply(fmt_price)
-                                _lot_disp["Cost Basis"] = (_lot_raw["quantity"] * _lot_sign * _lot_raw["price"]).apply(fmt_price)
+                                _lot_disp["Cost Basis"] = (_lot_raw["quantity"] * _lot_sign * _lot_raw["price"] * _lot_mult).apply(fmt_price)
                                 st.dataframe(_lot_disp, width='stretch', hide_index=True)
 
                                 # Summary under lots — use signed qty from trade side
@@ -10169,7 +10244,9 @@ if page == P_JOURNAL:
                                 else:
                                     _total_qty_dd = float(_dd_trades.loc[_dd_signs == 1, "quantity"].fillna(0).sum())
                                     _avg_c        = (_net_cost_dd / _total_qty_dd) if _total_qty_dd else 0.0
-                                _total_basis  = _avg_c * _total_qty_dd
+                                _total_basis  = float((_dd_sq * _dd_trades["entry_price"].fillna(0) * _dd_mult).sum())
+                                if _net_qty_dd < 0:
+                                    _total_basis = -_total_basis
                                 _ms1, _ms2, _ms3 = st.columns(3)
                                 _ms1.metric("Total Qty",   fmt_qty(_total_qty_dd))
                                 _ms2.metric("Avg Cost",    fmt_price(_avg_c))
