@@ -6,6 +6,10 @@ bullet: CI refuses the push otherwise, and the in-app update prompt shows
 these bullets to anyone updating. Entries before 2026-09-24 were rebuilt
 from the commit history.
 
+## 2026-12-30
+- Trading Plan: "Load into Editor" now really fills the editor with the saved plan. Before, the fields could stay blank in the browser
+- After loading a plan, the page scrolls up to the editor and confirms which plan was loaded
+
 ## 2026-12-29
 - Editing a trade's entry date, quantity or price now updates its tax lot too. Before, the Group by ticker table and the position's detail panel could show different sizes (for example 10 contracts in the table, 20 in the detail)
 - Trades already affected are repaired automatically the first time each log opens after this update. This also corrects a few older IB imports whose opening lot showed the closing fill

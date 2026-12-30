@@ -13648,18 +13648,73 @@ if _sub == S_PLAN:
         return None
 
     def _tp_reset_widgets():
-        """Drop the editor's widget state so each widget redraws from its tp_* value.
+        """Ask the next run to copy every tp_* value into its editor widget.
 
-        A keyed widget ignores value=/index= once its key is in session state,
-        and the editor copies the widget back into tp_* on every run, so a
-        Load or Clear that only set tp_* was undone straight away."""
-        for _k in [k for k in st.session_state if k.startswith("tp_") and k.endswith("_widget")]:
-            del st.session_state[_k]
+        A keyed widget ignores value=/index= once it exists, and deleting its
+        key isn't enough either: the browser keeps the old value and sends it
+        back. Writing the widget's own key before it is drawn is the supported
+        way to change what it shows, so Load / Clear set this flag and rerun."""
+        st.session_state["_tp_sync_widgets"] = True
+
+    def _tp_float(v):
+        try:
+            f = float(v)
+            return f if f == f else None
+        except (TypeError, ValueError):
+            return None
+
+    _tp_scroll_up = False
+    if st.session_state.pop("_tp_sync_widgets", False):
+        _ss = st.session_state
+        _tp_loaded_msg = _ss.pop("_tp_loaded_msg", None)
+        if _tp_loaded_msg:
+            st.toast(_tp_loaded_msg, icon="📂")
+            _tp_scroll_up = True
+        for _f in ("ticker", "rationale", "fundamentals", "technicals", "hold_time",
+                   "entry_signal", "confirm1", "confirm2", "notes"):
+            _ss[f"tp_{_f}_widget"] = str(_ss.get(f"tp_{_f}") or "")
+        _ss["tp_sentiment_widget"] = (_ss.get("tp_sentiment")
+                                      if _ss.get("tp_sentiment") in ("Bullish", "Bearish", "Neutral")
+                                      else "Neutral")
+        _ss["tp_instrument_widget"] = (_ss.get("tp_instrument")
+                                       if _ss.get("tp_instrument") in ("Stock", "Option", "Future", "ETF")
+                                       else "Stock")
+        _ss["tp_trade_type_widget"] = (_ss.get("tp_trade_type")
+                                       if _ss.get("tp_trade_type") in _TP_TRADE_TYPES
+                                       else _TP_TRADE_TYPES[1])
+        for _f in ("strike", "delta_target", "entry_price", "profit_target", "stop_loss"):
+            _ss[f"tp_{_f}_widget"] = _tp_float(_ss.get(f"tp_{_f}"))
+        try:
+            _ss["tp_expiration_widget"] = (pd.to_datetime(_ss["tp_expiration"]).date()
+                                           if _ss.get("tp_expiration") else None)
+        except Exception:
+            _ss["tp_expiration_widget"] = None
 
     # ════════════════════════════════════════════════════════════════════════
     # Section 1 — Ticker & Sentiment
     # ════════════════════════════════════════════════════════════════════════
     st.subheader("1 · Ticker & Sentiment")
+    if _tp_scroll_up:
+        # Load into Editor is clicked down in the saved-plan list; bring the
+        # filled-in editor into view so the load is visible. The nonce makes
+        # Streamlit treat each load as a new frame, so the script runs again.
+        st.iframe(f"""
+<script>
+(function() {{
+    var doc = window.parent.document, tries = 0;  // nonce {_time_global.time()}
+    (function find() {{
+        var hs = doc.querySelectorAll('h1, h2, h3');
+        for (var i = 0; i < hs.length; i++) {{
+            if ((hs[i].textContent || '').indexOf('1 · Ticker & Sentiment') !== -1) {{
+                hs[i].scrollIntoView({{behavior: 'smooth', block: 'start'}});
+                return;
+            }}
+        }}
+        if (++tries < 30) setTimeout(find, 100);
+    }})();
+}})();
+</script>
+""", height=1)
 
     _tp_c1, _tp_c2, _tp_c3, _tp_c4 = st.columns([2, 2, 2, 2])
 
@@ -14154,6 +14209,8 @@ if _sub == S_PLAN:
                     st.session_state["tp_delta_target"]  = _sp.get("delta_target")
                     st.session_state["tp_notes"]         = _sp.get("notes", "") or ""
                     st.session_state["tp_pending_attachments"] = []
+                    st.session_state["_tp_loaded_msg"] = (
+                        f"Loaded the {_sp.get('ticker') or 'saved'} plan into the editor")
                     _tp_reset_widgets()
                     st.rerun()
                 if _sp_btn2.button("🗑️  Delete Plan", key=f"tp_del_{_sp['id']}", width='stretch'):
